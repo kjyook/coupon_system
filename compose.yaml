@@ -1,0 +1,68 @@
+name: coupon-system
+x-app: &app
+  build: .
+  environment: &app-env
+    DB_URL: jdbc:mysql://mysql:3306/coupon_db?connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true
+    DB_USER: coupon
+    DB_PASSWORD: ${COUPON_DB_PASSWORD:-coupon-local}
+    REDIS_HOST: redis
+    KAFKA_SERVERS: kafka:29092
+
+services:
+  mysql:
+    image: mysql:8.0
+    environment:
+      MYSQL_DATABASE: coupon_db
+      MYSQL_USER: coupon
+      MYSQL_PASSWORD: ${COUPON_DB_PASSWORD:-coupon-local}
+      MYSQL_ROOT_PASSWORD: ${COUPON_ROOT_PASSWORD:-root-local}
+      TZ: UTC
+    command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_0900_ai_ci"]
+    ports: ["127.0.0.1:${MYSQL_PORT:-3306}:3306"]
+    volumes:
+      - mysql-data:/var/lib/mysql
+      - ./infra/mysql:/docker-entrypoint-initdb.d:ro
+  redis:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "always", "--maxmemory-policy", "noeviction"]
+    ports: ["127.0.0.1:${REDIS_PORT:-6379}:6379"]
+    volumes: ["redis-data:/data"]
+  kafka:
+    image: apache/kafka:4.1.2
+    environment:
+      CLUSTER_ID: z4LLWL4hQ7yS8CTkVf4Gwg
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: INTERNAL://:29092,EXTERNAL://:9092,CONTROLLER://:29093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:29092,EXTERNAL://localhost:${KAFKA_PORT:-9092}
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:29093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_HEAP_OPTS: -Xms192m -Xmx384m
+    entrypoint: ["/bin/bash", "/opt/coupon/start.sh"]
+    ports: ["127.0.0.1:${KAFKA_PORT:-9092}:9092"]
+    volumes:
+      - kafka-log:/var/lib/kafka/data
+      - ./infra/kafka:/opt/coupon:ro
+  api:
+    <<: *app
+    environment:
+      <<: *app-env
+      SPRING_PROFILES_ACTIVE: api
+    ports: ["127.0.0.1:${API_PORT:-8080}:8080"]
+  worker:
+    <<: *app
+    environment:
+      <<: *app-env
+      SPRING_PROFILES_ACTIVE: worker
+      SPRING_MAIN_WEB_APPLICATION_TYPE: none
+
+volumes:
+  mysql-data:
+  redis-data:
+  kafka-log:

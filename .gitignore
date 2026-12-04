@@ -1,0 +1,6 @@
+.gradle/
+.ruff_cache/
+build/
+__pycache__/
+*.class
+.DS_Store

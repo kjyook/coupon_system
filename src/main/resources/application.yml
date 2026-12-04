@@ -1,0 +1,42 @@
+server:
+  tomcat:
+    accept-count: 1200
+spring:
+  profiles:
+    default: api
+  datasource:
+    url: ${DB_URL:jdbc:mysql://localhost:3306/coupon_db?connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true}
+    username: ${DB_USER:coupon}
+    password: ${DB_PASSWORD:coupon-local}
+    hikari:
+      initialization-fail-timeout: -1
+      connection-timeout: 2000
+      maximum-pool-size: 12
+  jpa:
+    open-in-view: false
+    database-platform: org.hibernate.dialect.MySQLDialect
+    hibernate:
+      ddl-auto: none
+    properties:
+      hibernate.boot.allow_jdbc_metadata_access: false
+      hibernate.jdbc.time_zone: UTC
+  kafka:
+    bootstrap-servers: ${KAFKA_SERVERS:localhost:9092}
+    producer:
+      acks: all
+      properties:
+        enable.idempotence: true
+        delivery.timeout.ms: 7000
+        request.timeout.ms: 3000
+        max.block.ms: 4000
+    consumer:
+      enable-auto-commit: false
+      auto-offset-reset: earliest
+      max-poll-records: 1
+    listener:
+      ack-mode: record
+      missing-topics-fatal: false
+  task:
+    scheduling:
+      pool:
+        size: 5

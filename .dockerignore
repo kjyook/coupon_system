@@ -1,0 +1,7 @@
+.git
+.gradle
+.ruff_cache
+build
+docs
+scripts
+**/__pycache__
