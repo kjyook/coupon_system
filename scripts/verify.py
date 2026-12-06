@@ -12,6 +12,7 @@ import resource
 import subprocess
 import time
 import uuid
+from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -59,12 +60,10 @@ def api(path, user=1, payload=None, method="GET"):
     conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=25)
     try:
         body = json.dumps(payload) if payload is not None else None
-        conn.request(
-            method,
-            "/api/coupons/" + path,
-            body,
-            {"X-User-Id": str(user), "Content-Type": "application/json"},
-        )
+        headers = {"Content-Type": "application/json"}
+        if user is not None:
+            headers["X-User-Id"] = str(user)
+        conn.request(method, "/api/coupons/" + path, body, headers)
         res = conn.getresponse()
         return res.status, json.loads(res.read())
     finally:
@@ -233,27 +232,62 @@ def redis_restart():
 
 
 def stock_contracts():
+    def success(data):
+        return 200, {"success": True, "data": data, "message": None}
+
+    def error(code, message):
+        return code, {"success": False, "data": None, "message": message}
+
     assert api("999999999/issue", method="POST")[0] == 404
+    not_found = error(404, "쿠폰을 찾을 수 없습니다.")
+    assert api("-1/stock") == not_found
+    assert api("-1/issue-status", 7) == not_found
     event = campaign(1)
+    stock_path = f"{event}/stock"
+    status_path = f"{event}/issue-status"
+    assert api(stock_path, user=None) == success({"couponId": event, "remaining": 1})
     assert any(
         row["coupon"]["id"] == event and row["coupon"]["name"] == "통합검증"
         for row in api("available")[1]["data"]
     )
-    assert api(f"{event}/issue-status", 7)[1]["data"]["status"] == "NOT_APPLIED"
+    invalid_input = error(400, "요청 값이 올바르지 않습니다.")
+    assert api("invalid/stock") == invalid_input
+    assert api(status_path, user=None) == invalid_input
+    assert api(status_path, "invalid") == invalid_input
+    assert api(status_path, 0) == error(400, "양의 정수가 필요합니다.")
+    assert api(status_path, 7) == success({"status": "NOT_APPLIED"})
     issued = api(f"{event}/issue", 7, method="POST")
     assert issued[0] == 202
     aid = issued[1]["data"]["allocationId"]
-    until(lambda: api(f"{event}/issue-status", 7)[1]["data"]["status"] == "ISSUED")
-    assert api(f"{event}/issue-status", 7)[1]["data"]["allocationId"] == aid
+    until(lambda: api(status_path, 7)[1]["data"]["status"] == "ISSUED")
+    issued_coupon_id = int(
+        sql(f"SELECT id FROM issued_coupon WHERE coupon_id={event} AND user_id=7")
+    )
+    issued_status = success(
+        {"status": "ISSUED", "issuedCouponId": issued_coupon_id, "allocationId": aid}
+    )
+    assert api(status_path, 7) == issued_status
+    assert api(status_path, 8) == success({"status": "NOT_APPLIED"})
+    assert api(stock_path) == success({"couponId": event, "remaining": 0})
     assert all(row["coupon"]["id"] != event for row in api("available")[1]["data"])
     assert api("users/7", 8)[0] == 403
+
+    redis("HSET", f"coupon:{event}", "open", "0")
+    try:
+        stock_not_ready = error(503, "쿠폰 재고를 확인할 수 없습니다.")
+        assert api(stock_path) == stock_not_ready
+        assert api(status_path, 8) == stock_not_ready
+        assert api(status_path, 7) == issued_status
+    finally:
+        redis("HSET", f"coupon:{event}", "open", "1")
+
     expired = int(
         sql("""INSERT INTO coupon(name,coupon_type,discount_value,total_quantity,valid_days,start_date,end_date)
         VALUES('ended','FIXED_AMOUNT',100,100,1,UTC_TIMESTAMP(3)-INTERVAL 2 DAY,UTC_TIMESTAMP(3)-INTERVAL 1 DAY);
         SELECT LAST_INSERT_ID()""")
     )
     until(lambda: api(f"{expired}/issue", method="POST")[0] == 400)
-    print("PASS issue status, list, 404/400/409, wallet ownership", flush=True)
+    print("PASS stock and issue status contracts, available list, wallet ownership", flush=True)
 
 
 def use_body(key, order=9001, amount=19999):
@@ -284,16 +318,16 @@ def redemption():
     user = 7001
     owned = mint(user)
     key = uuid.uuid4().hex
-    assert any(
-        row["issuedCouponId"] == owned
-        for row in api(f"users/{user}/usable", user)[1]["data"]
-    )
+    wallet = next(row for row in api(f"users/{user}/usable", user)[1]["data"] if row["issuedCouponId"] == owned)
+    assert all(datetime.fromisoformat(wallet[field]).tzinfo is None for field in ("issuedAt", "expiredAt"))
+    assert wallet["usedAt"] is None
     original = use_body(key)
     submit(owned, user, original)
     submit(owned, user, original)
     submit(owned, user, use_body(key, amount=25000))
     until(lambda: status(user, key)["status"] == "USED")
     result = status(user, key)
+    assert all(datetime.fromisoformat(result[field]).tzinfo is None for field in ("acceptedAt", "usedAt"))
     assert (result["discountAmount"], result["orderAmount"], result["finalAmount"]) == (
         2999,
         19999,
@@ -314,10 +348,9 @@ def redemption():
         row["issuedCouponId"] != owned
         for row in api(f"users/{user}/usable", user)[1]["data"]
     )
-    assert any(
-        row["issuedCouponId"] == owned and row["status"] == "USED"
-        for row in api(f"users/{user}", user)[1]["data"]
-    )
+    wallet = api(f"users/{user}", user)
+    assert any(row["issuedCouponId"] == owned and row["status"] == "USED" for row in wallet[1]["data"])
+    assert api(f"users/{user}/usable;view=mobile", user) == wallet
     print(
         "PASS use replay, conflicting amount, discount, second order and lists",
         flush=True,
@@ -327,12 +360,18 @@ def redemption():
 def database_outage():
     user = 7002
     owned = mint(user)
+    event = int(sql(f"SELECT coupon_id FROM issued_coupon WHERE id={owned}"))
     key = uuid.uuid4().hex
     compose("stop", "mysql")
     try:
         compose("restart", "api")
         until(lambda: api(f"{owned}/use", user, use_body(key), "POST")[0] == 202, 100)
         assert api(f"users/{user}", user)[0] == 503
+        assert api(f"{event}/stock")[0] == 200
+        assert api(f"{event}/issue-status", user) == (
+            503,
+            {"success": False, "data": None, "message": "일시적으로 처리할 수 없습니다."},
+        )
     finally:
         compose("start", "mysql")
     until(lambda: status(user, key)["status"] == "USED", 120)
@@ -814,8 +853,15 @@ def broker_outage():
         accepted = api(f"{event}/issue", user, method="POST")
         assert accepted[0] == 202, accepted
         allocation = accepted[1]["data"]["allocationId"]
-        pending = api(f"{event}/issue-status", user)[1]["data"]
-        assert pending == {"allocationId": allocation, "status": "PROCESSING"}
+        pending = api(f"{event}/issue-status", user)
+        assert pending == (
+            200,
+            {
+                "success": True,
+                "data": {"allocationId": allocation, "status": "PROCESSING"},
+                "message": None,
+            },
+        )
         assert all(
             row["couponId"] != event for row in api(f"users/{user}", user)[1]["data"]
         )

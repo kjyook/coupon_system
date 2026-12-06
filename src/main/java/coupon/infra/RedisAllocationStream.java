@@ -1,7 +1,7 @@
-package coupon;
+package coupon.infra;
 
+import coupon.model.Events;
 import org.springframework.context.annotation.Profile;
-import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
 import redis.clients.jedis.*;
@@ -11,51 +11,53 @@ import redis.clients.jedis.params.XReadGroupParams;
 import redis.clients.jedis.resps.StreamEntry;
 
 import java.util.*;
+import java.util.function.Consumer;
 
 @Component
 @Profile("worker")
-class StreamRelay {
+public class RedisAllocationStream {
+    static final String STREAM = "coupon:allocations";
+    private static final String GROUP = "issue-relay";
     private final JedisPool pool;
-    private final Messaging kafka;
     private final String consumer = UUID.randomUUID().toString();
     private StreamEntryID cursor = new StreamEntryID("0-0");
 
-    StreamRelay(JedisPool pool, Messaging kafka) {
+    public RedisAllocationStream(JedisPool pool) {
         this.pool = pool;
-        this.kafka = kafka;
     }
 
-    @Scheduled(fixedDelay = 50)
-    void forward() {
+    public void forward(Consumer<Events.Allocation> deliver) {
         try (Jedis redis = pool.getResource()) {
             try {
-                redis.xgroupCreate(Events.STREAM, Events.RELAY, new StreamEntryID("0-0"), true);
+                redis.xgroupCreate(STREAM, GROUP, new StreamEntryID("0-0"), true);
             } catch (JedisDataException e) {
                 if (!e.getMessage().startsWith("BUSYGROUP")) throw e;
             }
             var claimed =
                     redis.xautoclaim(
-                            Events.STREAM,
-                            Events.RELAY,
+                            STREAM,
+                            GROUP,
                             consumer,
                             5000,
                             cursor,
                             new XAutoClaimParams().count(64));
             cursor = claimed.getKey();
-            for (var record : claimed.getValue()) send(redis, record);
+            for (var record : claimed.getValue()) send(redis, record, deliver);
             var batches =
                     redis.xreadGroup(
-                            Events.RELAY,
+                            GROUP,
                             consumer,
                             new XReadGroupParams().count(64).block(400),
-                            Map.of(Events.STREAM, StreamEntryID.XREADGROUP_UNDELIVERED_ENTRY));
+                            Map.of(STREAM, StreamEntryID.XREADGROUP_UNDELIVERED_ENTRY));
             if (batches != null) {
-                for (var batch : batches) for (var record : batch.getValue()) send(redis, record);
+                for (var batch : batches) {
+                    for (var record : batch.getValue()) send(redis, record, deliver);
+                }
             }
         }
     }
 
-    private void send(Jedis redis, StreamEntry record) {
+    private void send(Jedis redis, StreamEntry record, Consumer<Events.Allocation> deliver) {
         var data = record.getFields();
         var allocation =
                 new Events.Allocation(
@@ -63,13 +65,13 @@ class StreamRelay {
                         Long.parseLong(data.get("userId")),
                         data.get("allocationId"),
                         Long.parseLong(data.get("allocatedAt")));
-        kafka.send(Events.ISSUE, allocation.allocationId(), allocation);
+        deliver.accept(allocation);
         redis.eval(
                 """
                 redis.call('XACK', KEYS[1], ARGV[1], ARGV[2])
                 return redis.call('XDEL', KEYS[1], ARGV[2])
                 """,
-                List.of(Events.STREAM),
-                List.of(Events.RELAY, record.getID().toString()));
+                List.of(STREAM),
+                List.of(GROUP, record.getID().toString()));
     }
 }

@@ -1,5 +1,6 @@
-package coupon;
+package coupon.repository;
 
+import coupon.model.Coupon;
 import org.springframework.data.jpa.repository.JpaRepository;
 
 import java.time.LocalDateTime;
@@ -11,4 +12,9 @@ public interface CouponRepository extends JpaRepository<Coupon, Long> {
                     String status, LocalDateTime start, LocalDateTime end);
 
     List<Coupon> findByStockPreparedFalseOrderById();
+
+    default List<Coupon> findAvailableAt(LocalDateTime now) {
+        return findByStatusAndStockPublishedTrueAndStartDateLessThanEqualAndEndDateGreaterThanOrderById(
+                "ACTIVE", now, now);
+    }
 }

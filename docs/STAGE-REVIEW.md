@@ -23,7 +23,7 @@
 | 사용 가능 목록 | 경로의 사용자 ID. 쿠폰명·유형·할인 값, 최소 주문 금액·최대 할인액, 만료 시각 등 | 현재 보유 목록에서 미사용·유효 조건만 추가한다. 할인 조건 필드가 빠진다. |
 | 쿠폰 사용 | 본문의 `userId`, `orderId`, `orderAmount`. 200에 보유 쿠폰 ID·주문 ID·확정 할인액·사용 시각 | 사용자 헤더와 별도 `requestId` 필수. Kafka 접수 후 202, 확정 결과는 별도 조회. 기존 요청 번호 없는 재시도도 같은 주문에 할인이 한 번만 적용되도록 정해야 한다. |
 
-기존 원문은 공통 응답의 비어 있는 필드까지 `null`로 표시한다. 단계별 예시에는 일부 필드가 생략돼 있다. 추가 필드 허용 여부와 독립적으로 HTTP 상태와 필수 데이터의 의미는 맞춰야 한다. 예시 만료 시각만으로 기존의 발급 후 만료 계산 규칙을 변경하지 않는다. [현재 컨트롤러](../src/main/java/coupon/CouponApi.java) · [오류 응답](../src/main/java/coupon/ApiErrors.java)
+기존 원문은 공통 응답의 비어 있는 필드까지 `null`로 표시한다. 단계별 예시에는 일부 필드가 생략돼 있다. 추가 필드 허용 여부와 독립적으로 HTTP 상태와 필수 데이터의 의미는 맞춰야 한다. 예시 만료 시각만으로 기존의 발급 후 만료 계산 규칙을 변경하지 않는다. [현재 조회 컨트롤러](../src/main/java/coupon/controller/CouponQueryController.java) · [현재 요청 컨트롤러](../src/main/java/coupon/controller/CouponCommandController.java) · [오류 응답](../src/main/java/coupon/controller/GlobalExceptionHandler.java)
 
 ## 제공 도구로 검사할 때
 

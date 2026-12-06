@@ -1,4 +1,4 @@
-package coupon;
+package coupon.model;
 
 import jakarta.persistence.*;
 
@@ -20,8 +20,8 @@ public class Coupon {
     public int validDays;
     public LocalDateTime startDate;
     public LocalDateTime endDate;
-    @com.fasterxml.jackson.annotation.JsonIgnore public boolean stockPrepared;
-    @com.fasterxml.jackson.annotation.JsonIgnore public boolean stockPublished;
+    public boolean stockPrepared;
+    public boolean stockPublished;
 
     public long discount(long amount) {
         long discounted =

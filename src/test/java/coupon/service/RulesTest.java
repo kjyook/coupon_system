@@ -1,7 +1,8 @@
-package coupon;
+package coupon.service;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import coupon.model.Coupon;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -9,9 +10,9 @@ import java.util.List;
 class RulesTest {
     @Test
     void cleanupStopsAtFirstUnconfirmedOffset() {
-        assertEquals(35, LogCleanup.contiguousEnd(34, List.of(34L, 36L)));
-        assertEquals(37, LogCleanup.contiguousEnd(34, List.of(34L, 35L, 36L)));
-        assertEquals(34, LogCleanup.contiguousEnd(34, List.of()));
+        assertEquals(35, KafkaLogCleanupService.contiguousEnd(34, List.of(34L, 36L)));
+        assertEquals(37, KafkaLogCleanupService.contiguousEnd(34, List.of(34L, 35L, 36L)));
+        assertEquals(34, KafkaLogCleanupService.contiguousEnd(34, List.of()));
     }
 
     @Test
