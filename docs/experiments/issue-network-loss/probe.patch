@@ -1,0 +1,52 @@
+--- a/coupon/service/IssueDecisionService.java
++++ b/coupon/service/IssueDecisionService.java
+@@ -33,7 +33,11 @@
+     }
+ 
++    @org.springframework.beans.factory.annotation.Autowired
++    private coupon.worker.SplitProbe probe;
++
+     // The listener publishes the cache hint only after this transaction commits.
+     @Transactional
+     public Reason decide(Events.Issue request, Events.Message source) {
++        probe.at("before-lock", request);
+         var campaign = coupons.lockById(request.couponId());
+         Reason closed = null;
+@@ -53,4 +57,5 @@
+         }
+         records.markStored(source);
++        probe.at("before-commit", request);
+         return closed;
+     }
+--- a/coupon/worker/IssueDispatcher.java
++++ b/coupon/worker/IssueDispatcher.java
+@@ -88,4 +88,5 @@
+             var lane = lanes.computeIfAbsent(request.couponId(), ignored -> new Lane());
+             lane.queue.addLast(new Work(request, source, completed));
++            log.info("LAB_QUEUED {} {} {} {}", request.couponId(), request.userId(), record.partition(), record.offset());
+             if (lane.queue.size() == 1) schedule(lane, 0);
+         }
+@@ -103,4 +104,5 @@
+             try {
+                 var closure = decisions.decide(work.request(), work.source());
++                log.info("LAB_DECIDED {} {} {}", work.request().couponId(), work.request().userId(), work.source().offset());
+                 if (closure != null) cache.markClosed(work.request().couponId(), closure);
+                 synchronized (this) {
+--- a/coupon/worker/RingIssueConsumer.java
++++ b/coupon/worker/RingIssueConsumer.java
+@@ -105,4 +105,5 @@
+         @Override
+         public void onPartitionsRevoked(Collection<TopicPartition> revoked) {
++            for (var tp : revoked) log.info("LAB_REVOKE {}", tp);
+             // A prefix not yet confirmed by Kafka is safe to replay via the receipt in MySQL.
+             for (var partition : revoked) {
+@@ -132,5 +133,8 @@
+                 return;
+             }
+-            offsets.forEach((tp, next) -> partitions.get(tp).window.committed(next.offset()));
++            offsets.forEach((tp, next) -> {
++                log.info("LAB_COMMIT {} {}", tp, next.offset());
++                partitions.get(tp).window.committed(next.offset());
++            });
+         }
+ 
