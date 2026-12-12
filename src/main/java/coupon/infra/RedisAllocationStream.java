@@ -28,6 +28,7 @@ public class RedisAllocationStream {
 
     public void forward(Consumer<Events.Allocation> deliver) {
         try (Jedis redis = pool.getResource()) {
+            if (redis.xlen(STREAM) == 0) return;
             try {
                 redis.xgroupCreate(STREAM, GROUP, new StreamEntryID("0-0"), true);
             } catch (JedisDataException e) {

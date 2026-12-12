@@ -56,13 +56,15 @@ def redis(*args):
     return compose("exec", "-T", "redis", "redis-cli", "--raw", *args)
 
 
-def api(path, user=1, payload=None, method="GET"):
+def api(path, user=1, payload=None, method="GET", request_id=None):
     conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=25)
     try:
         body = json.dumps(payload) if payload is not None else None
         headers = {"Content-Type": "application/json"}
         if user is not None:
             headers["X-User-Id"] = str(user)
+        if request_id is not None:
+            headers["Idempotency-Key"] = request_id
         conn.request(method, "/api/coupons/" + path, body, headers)
         res = conn.getresponse()
         return res.status, json.loads(res.read())
@@ -103,9 +105,7 @@ def campaign(quantity=100):
 async def burst(event, users, use_requests=None):
     gate = asyncio.Event()
 
-    async def request(user):
-        await gate.wait()
-        begin = time.perf_counter()
+    async def send(user, receipt_id, begin):
         reader, writer = await asyncio.wait_for(
             asyncio.open_connection("127.0.0.1", PORT), 30
         )
@@ -121,13 +121,15 @@ async def burst(event, users, use_requests=None):
             writer.write(
                 (
                     f"POST /api/coupons/{path} HTTP/1.0\r\nHost: localhost\r\n"
-                    f"X-User-Id: {user}\r\nContent-Type: application/json\r\n"
+                    f"X-User-Id: {user}\r\nIdempotency-Key: {receipt_id}\r\nContent-Type: application/json\r\n"
                     f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n"
                 ).encode()
                 + payload
             )
             await writer.drain()
             raw = await asyncio.wait_for(reader.read(), 40)
+            if not raw:
+                raise ConnectionResetError("connection closed before HTTP response")
             header, body = raw.split(b"\r\n\r\n", 1)
             return (
                 user,
@@ -139,19 +141,44 @@ async def burst(event, users, use_requests=None):
             writer.close()
             await writer.wait_closed()
 
+    retries = 0
+
+    async def request(user):
+        nonlocal retries
+        receipt_id = uuid.uuid4().hex
+        await gate.wait()
+        begin = time.perf_counter()
+        for attempt in range(5):
+            try:
+                return await send(user, receipt_id, begin)
+            except (ConnectionError, asyncio.IncompleteReadError):
+                if attempt == 4:
+                    raise
+                retries += 1
+                await asyncio.sleep(0.05 * (attempt + 1))
+
     tasks = [asyncio.create_task(request(user)) for user in users]
     await asyncio.sleep(0)
     gate.set()
-    return await asyncio.gather(*tasks)
+    results = await asyncio.gather(*tasks)
+    print(f"burst: {len(tasks)} requests, {retries} transport retries", flush=True)
+    return results
 
 
-def winners(rows):
-    return {(u, b["data"]["allocationId"]) for u, status, b, _ in rows if status == 202}
+def issue(event, user, request_id=None):
+    return api(f"{event}/issue", user, method="POST", request_id=request_id)
 
 
-def redis_winners(event):
-    lines = redis("HGETALL", f"coupon:{event}:winners").splitlines()
-    return {(int(u), aid) for u, aid in zip(lines[::2], lines[1::2])}
+def receipt(event, user, key):
+    return api(f"{event}/issue-requests/{key}", user)
+
+
+def finished(event, user, key):
+    return until(lambda: (r := receipt(event, user, key))[0] == 200 and r[1]["data"])
+
+
+def wait_for_results(event, count):
+    until(lambda: int(sql(f"SELECT COUNT(*) FROM issue_request WHERE coupon_id={event}")) == count, 150)
 
 
 def db_winners(event):
@@ -165,7 +192,6 @@ def db_winners(event):
 
 
 def check_final(event, expected, remaining):
-    assert redis_winners(event) == expected
     until(lambda: db_winners(event) == expected)
     assert int(sql(f"SELECT issued_quantity FROM coupon WHERE id={event}")) == len(
         expected
@@ -173,121 +199,72 @@ def check_final(event, expected, remaining):
     assert int(
         sql(f"SELECT COUNT(*) FROM issued_coupon WHERE coupon_id={event}")
     ) == len(expected)
-    assert api(f"{event}/stock")[1]["data"]["remaining"] == remaining
+    until(lambda: api(f"{event}/stock")[1]["data"]["remaining"] == remaining)
 
 
 def concurrency():
-    for people, count, error in [
-        (list(range(1, 1001)), 100, "쿠폰 재고가 소진되었습니다."),
-        ([7] * 100, 1, "이미 발급받은 쿠폰입니다."),
-    ]:
-        event = campaign()
-        start = time.perf_counter()
-        rows = asyncio.run(burst(event, people))
-        statuses = collections.Counter(r[1] for r in rows)
-        assert statuses == {202: count, 409: len(people) - count}, statuses
-        assert all(r[2]["message"] == error for r in rows if r[1] == 409)
-        expected = winners(rows)
-        assert len(expected) == count
-        check_final(event, expected, 100 - count)
-        for status in (202, 409):
-            times = sorted(r[3] for r in rows if r[1] == status)
-            print(
-                f"HTTP {status}: {len(times)} requests, p95 {times[(95 * len(times) - 1) // 100]:.0f} ms",
-                flush=True,
-            )
-        print(
-            f"PASS {len(people)} requests; {count} matching allocations; final observed "
-            f"{time.perf_counter() - start:.2f}s",
-            flush=True,
-        )
+    for people, stock, winners, other in [(range(1, 1001), 100, 100, "CLOSED"), ([7]*100, 100, 1, "DUPLICATE")]:
+        event = campaign(stock)
+        compose("stop", "worker")
+        try:
+            rows = asyncio.run(burst(event, people))
+            assert all(r[1] == 202 and r[2]["data"]["status"] == "PROCESSING" for r in rows), collections.Counter(r[1] for r in rows)
+            received = {(u, b["data"]["requestId"]) for u, _, b, _ in rows}
+            assert len(received) == len(people) and not db_winners(event)
+        finally:
+            compose("start", "worker")
+        wait_for_results(event, len(received))
+        ordered = [r.split() for r in sql(f"""SELECT user_id,request_id,state,source_partition
+            FROM issue_request WHERE coupon_id={event} ORDER BY source_offset""").splitlines()]
+        assert len({p for _, _, _, p in ordered}) == 1
+        assert {(int(u), k) for u,k,_,_ in ordered} == received
+        assert [r[2] for r in ordered] == ["ISSUED"]*winners + [other]*(len(rows)-winners)
+        actual = db_winners(event)
+        assert {u for u,_ in actual} == {int(r[0]) for r in ordered[:winners]}
+        check_final(event, actual, stock-winners)
+        print(f"PASS {len(rows)} HTTP receipts, first {winners} eligible issued in Kafka offset order, {len(rows)-winners} {other}", flush=True)
 
 
 def redis_restart():
-    event = campaign()
-    first = winners(asyncio.run(burst(event, range(1, 81))))
-    assert len(first) == 80
-    check_final(event, first, 20)
-    compose("stop", "worker")
+    event = campaign(1)
+    compose("stop", "redis")
     try:
-        last = winners(asyncio.run(burst(event, range(81, 101))))
-        assert len(last) == 20
-        expected = first | last
-        assert db_winners(event) == first and redis_winners(event) == expected
-        compose("kill", "-s", "SIGKILL", "redis")
-        compose("start", "redis")
-        until(lambda: redis("PING") == "PONG")
-        assert redis_winners(event) == expected
-        # Redis can be ready locally before the API reconnects to its container address.
-        until(lambda: api(f"{event}/stock")[0] == 200)
-        rejected = api(f"{event}/issue", user=101, method="POST")
-        assert (
-            rejected[0] == 409
-            and rejected[1]["message"] == "쿠폰 재고가 소진되었습니다."
-        ), rejected
+        accepted = issue(event, 1)
+        assert accepted[0] == 202
+        original = finished(event, 1, accepted[1]["data"]["requestId"])
+        assert original["status"] == "ISSUED"
+        excess = issue(event, 2)
+        assert excess[0] == 202 and finished(event, 2, excess[1]["data"]["requestId"])["status"] == "CLOSED"
     finally:
-        compose("start", "worker")
-    check_final(event, expected, 0)
-    print("PASS Redis crash: original 80 + 20, no client retries", flush=True)
+        compose("start", "redis")
+    assert api(f"{event}/stock")[1]["data"]["remaining"] == 0
+    until(lambda: issue(event, 3)[0] == 409)
+    assert issue(event, 1, original["requestId"]) == (200, {"success": True, "data": original, "message": None})
+    assert len(db_winners(event)) == 1
+    print("PASS Redis unavailable, authoritative DB limit and cached closure restored", flush=True)
 
 
 def stock_contracts():
-    def success(data):
-        return 200, {"success": True, "data": data, "message": None}
-
-    def error(code, message):
-        return code, {"success": False, "data": None, "message": message}
-
-    assert api("999999999/issue", method="POST")[0] == 404
-    not_found = error(404, "쿠폰을 찾을 수 없습니다.")
-    assert api("-1/stock") == not_found
-    assert api("-1/issue-status", 7) == not_found
     event = campaign(1)
-    stock_path = f"{event}/stock"
-    status_path = f"{event}/issue-status"
-    assert api(stock_path, user=None) == success({"couponId": event, "remaining": 1})
-    assert any(
-        row["coupon"]["id"] == event and row["coupon"]["name"] == "통합검증"
-        for row in api("available")[1]["data"]
-    )
-    invalid_input = error(400, "요청 값이 올바르지 않습니다.")
-    assert api("invalid/stock") == invalid_input
-    assert api(status_path, user=None) == invalid_input
-    assert api(status_path, "invalid") == invalid_input
-    assert api(status_path, 0) == error(400, "양의 정수가 필요합니다.")
-    assert api(status_path, 7) == success({"status": "NOT_APPLIED"})
-    issued = api(f"{event}/issue", 7, method="POST")
-    assert issued[0] == 202
-    aid = issued[1]["data"]["allocationId"]
-    until(lambda: api(status_path, 7)[1]["data"]["status"] == "ISSUED")
-    issued_coupon_id = int(
-        sql(f"SELECT id FROM issued_coupon WHERE coupon_id={event} AND user_id=7")
-    )
-    issued_status = success(
-        {"status": "ISSUED", "issuedCouponId": issued_coupon_id, "allocationId": aid}
-    )
-    assert api(status_path, 7) == issued_status
-    assert api(status_path, 8) == success({"status": "NOT_APPLIED"})
-    assert api(stock_path) == success({"couponId": event, "remaining": 0})
+    key = uuid.uuid4().hex
+    assert api(f"{event}/stock")[1]["data"]["remaining"] == 1
+    assert any(row["coupon"]["id"] == event for row in api("available")[1]["data"])
+    assert issue(event, 7, "bad key")[0] == 400
+    assert issue(event, 0, key)[0] == 400
+    assert api("-1/stock")[0] == 404
+    assert issue(event, 7, key)[0] == 202
+    won = finished(event, 7, key)
+    assert won["status"] == "ISSUED" and won["issuedCouponId"]
+    assert receipt(event, 8, key)[0] == 202
+    until(lambda: issue(event, 7, "different")[0] == 409)
+    assert issue(event, 7, key)[1]["data"] == won
+    assert api(f"{event}/issue-status", 7)[1]["data"]["issuedCouponId"] == won["issuedCouponId"]
+    assert api(f"{event}/stock")[1]["data"]["remaining"] == 0
     assert all(row["coupon"]["id"] != event for row in api("available")[1]["data"])
     assert api("users/7", 8)[0] == 403
-
-    redis("HSET", f"coupon:{event}", "open", "0")
-    try:
-        stock_not_ready = error(503, "쿠폰 재고를 확인할 수 없습니다.")
-        assert api(stock_path) == stock_not_ready
-        assert api(status_path, 8) == stock_not_ready
-        assert api(status_path, 7) == issued_status
-    finally:
-        redis("HSET", f"coupon:{event}", "open", "1")
-
-    expired = int(
-        sql("""INSERT INTO coupon(name,coupon_type,discount_value,total_quantity,valid_days,start_date,end_date)
-        VALUES('ended','FIXED_AMOUNT',100,100,1,UTC_TIMESTAMP(3)-INTERVAL 2 DAY,UTC_TIMESTAMP(3)-INTERVAL 1 DAY);
-        SELECT LAST_INSERT_ID()""")
-    )
-    until(lambda: api(f"{expired}/issue", method="POST")[0] == 400)
-    print("PASS stock and issue status contracts, available list, wallet ownership", flush=True)
+    missing = issue(999999999, 7, key)
+    assert missing[0] == 202 and finished(999999999, 7, key)["status"] == "NOT_FOUND"
+    print("PASS receipt scope, replay after closure, stock and wallet ownership", flush=True)
 
 
 def use_body(key, order=9001, amount=19999):
@@ -362,12 +339,19 @@ def database_outage():
     owned = mint(user)
     event = int(sql(f"SELECT coupon_id FROM issued_coupon WHERE id={owned}"))
     key = uuid.uuid4().hex
+    until(lambda: redis("GET", f"coupon:closed:{event}") == "SOLD_OUT")
     compose("stop", "mysql")
     try:
         compose("restart", "api")
         until(lambda: api(f"{owned}/use", user, use_body(key), "POST")[0] == 202, 100)
         assert api(f"users/{user}", user)[0] == 503
         assert api(f"{event}/stock")[0] == 200
+        before = kafka_offsets("coupon.issue.requests")
+        assert len(before) == 2
+        for visitor in range(8100, 8200):
+            code, body = api(f"{event}/issue?newOnly=true", visitor, method="POST", request_id="fresh-while-db-down")
+            assert code == 409 and body["message"] == "마감된 행사입니다."
+        assert kafka_offsets("coupon.issue.requests") == before
         assert api(f"{event}/issue-status", user) == (
             503,
             {"success": False, "data": None, "message": "일시적으로 처리할 수 없습니다."},
@@ -383,7 +367,7 @@ def database_outage():
         )
         == 1
     )
-    print("PASS API cold start and Kafka acceptance while MySQL down", flush=True)
+    print("PASS MySQL down: use accepted; 100 fresh closed applications rejected with 0 new Kafka records", flush=True)
 
 
 def kafka_offsets(topic, when="latest"):
@@ -407,55 +391,29 @@ def kafka_offsets(topic, when="latest"):
 
 
 def lost_ack():
-    event = campaign(1)
+    event = campaign(3)
+    key = uuid.uuid4().hex
     compose("stop", "worker")
     try:
-        user = 8001
-        allocation = api(f"{event}/issue", user, method="POST")[1]["data"][
-            "allocationId"
-        ]
-        # A relay received this pending entry and published it, but never XACKed it.
-        lines = redis(
-            "XREADGROUP",
-            "GROUP",
-            "issue-relay",
-            "interrupted-test-relay",
-            "COUNT",
-            1,
-            "STREAMS",
-            "coupon:allocations",
-            ">",
-        ).splitlines()
-        fields = dict(zip(lines[2::2], lines[3::2]))
-        assert fields["allocationId"] == allocation, fields
-        payload = {
-            "couponId": event,
-            "userId": user,
-            "allocationId": allocation,
-            "allocatedAt": int(fields["allocatedAt"]),
-        }
-        before = sum(kafka_offsets("coupon.issue").values())
-        compose(
-            "exec",
-            "-T",
-            "kafka",
-            "/opt/kafka/bin/kafka-console-producer.sh",
-            "--bootstrap-server",
-            "localhost:29092",
-            "--topic",
-            "coupon.issue",
-            "--property",
-            "parse.key=true",
-            input_text=allocation + "\t" + json.dumps(payload) + "\n",
-        )
+        for _ in range(2):
+            assert issue(event, 7, key)[0] == 202
+        assert issue(event, 7, "second-attempt")[0] == 202
+        assert receipt(event, 7, key)[0] == 202
     finally:
         compose("start", "worker")
-    until(lambda: sum(kafka_offsets("coupon.issue").values()) >= before + 2)
-    check_final(event, {(user, allocation)}, 0)
-    print(
-        "PASS Kafka already recorded + no Redis XACK: two messages, one owned coupon",
-        flush=True,
-    )
+    won = finished(event, 7, key)
+    assert won["status"] == "ISSUED"
+    duplicate = finished(event, 7, "second-attempt")
+    assert duplicate["status"] == "DUPLICATE"
+    assert duplicate["issuedCouponId"] == won["issuedCouponId"]
+    assert sql(f"""SELECT expired_at = TIMESTAMPADD(DAY, c.valid_days, issued_at)
+        FROM issued_coupon i JOIN coupon c ON c.id=i.coupon_id
+        WHERE i.id={won['issuedCouponId']}""") == "1"
+    assert len(db_winners(event)) == 1
+    until(lambda: api(f"{event}/stock")[1]["data"]["remaining"] == 2)
+    assert issue(event, 7, key)[0] == 202
+    assert finished(event, 7, key) == won
+    print("PASS lost HTTP receipt, replay and independent duplicate application", flush=True)
 
 
 def expiry_and_lock():
@@ -518,9 +476,11 @@ def dead_letter():
     # A campaign-specific invariant error while the database is otherwise healthy.
     sql(f"UPDATE coupon SET issued_quantity=1 WHERE id={event}")
     user = 7200
-    result = api(f"{event}/issue", user, method="POST")
-    assert result[0] == 202
-    allocation = result[1]["data"]["allocationId"]
+    allocation = str(uuid.uuid4())
+    payload = {"couponId": event, "userId": user, "allocationId": allocation, "allocatedAt": int(time.time()*1000)}
+    compose("exec", "-T", "kafka", "/opt/kafka/bin/kafka-console-producer.sh", "--bootstrap-server",
+            "localhost:29092", "--topic", "coupon.issue", "--property", "parse.key=true",
+            input_text=allocation + "\t" + json.dumps(payload) + "\n")
     lookup = f"SELECT id FROM recovery_job WHERE event_key='{allocation}'"
     job = int(until(lambda: sql(lookup), 60))
     assert not db_winners(event)
@@ -621,45 +581,42 @@ def two_orders():
 
 
 def issue_boundary():
-    # Evaluate the production Lua on a fixed test clock, using isolated keys in test Redis.
-    script = (ROOT / "src/main/resources/redis/reserve.lua").read_text()
-    clock = "redis.call('TIME')"
-    assert script.count(clock) == 1
-    for stamp, expected in [
-        (999, "PERIOD"),
-        (1000, "OK"),
-        (1999, "OK"),
-        (2000, "PERIOD"),
-    ]:
-        prefix = "verify:" + uuid.uuid4().hex
-        redis(
-            "HSET",
-            prefix,
-            "open",
-            "1",
-            "start",
-            "1000",
-            "finish",
-            "2000",
-            "remaining",
-            "1",
-        )
-        deterministic = script.replace(
-            clock, "{" + f"'{stamp // 1000}','{stamp % 1000 * 1000}'" + "}"
-        )
-        outcome = redis(
-            "EVAL",
-            deterministic,
-            "3",
-            prefix,
-            prefix + ":w",
-            prefix + ":s",
-            "1",
-            "1",
-            uuid.uuid4().hex,
-        )
-        assert outcome == expected, (stamp, outcome)
-    print("PASS Redis Lua period boundaries with controlled clock", flush=True)
+    event = campaign(3)
+    compose("stop", "worker")
+    try:
+        assert issue(event, 61, "before-end")[0] == 202
+        time.sleep(0.1)
+        sql(f"UPDATE coupon SET end_date=UTC_TIMESTAMP(3) WHERE id={event}")
+        time.sleep(0.1)
+        assert issue(event, 62, "after-end")[0] == 202
+    finally:
+        compose("start", "worker")
+    assert finished(event, 61, "before-end")["status"] == "ISSUED"
+    assert finished(event, 62, "after-end")["status"] == "CLOSED"
+    assert sql(f"""SELECT COUNT(*) FROM issue_request r JOIN coupon c ON c.id=r.coupon_id
+        WHERE c.id={event} AND ((r.state='ISSUED' AND r.accepted_at<c.end_date)
+        OR (r.state='CLOSED' AND r.accepted_at>=c.end_date))""") == "2"
+    print("PASS first Kafka append time on both sides of deadline with worker paused", flush=True)
+
+
+def issue_order_recovery():
+    event = campaign(1)
+    constraint = "test_retry_" + str(event)
+    sql(f"""ALTER TABLE issued_coupon ADD CONSTRAINT {constraint}
+        CHECK (coupon_id <> {event} OR user_id <> 90001)""")
+    try:
+        assert issue(event, 90001, "first")[0] == 202
+        assert issue(event, 90002, "second")[0] == 202
+        time.sleep(7)
+        assert not db_winners(event)
+        assert receipt(event, 90001, "first")[0] == 202
+        assert receipt(event, 90002, "second")[0] == 202
+    finally:
+        sql(f"ALTER TABLE issued_coupon DROP CHECK {constraint}")
+    assert finished(event, 90001, "first")["status"] == "ISSUED"
+    assert finished(event, 90002, "second")["status"] == "CLOSED"
+    assert sql(f"SELECT issued_quantity FROM coupon WHERE id={event}") == "1"
+    print("PASS first applicant retains last coupon across repeated transaction failures", flush=True)
 
 
 def cleanup_gap():
@@ -726,7 +683,10 @@ def cleanup_gap():
 
 def restart_all():
     event = campaign(5)
-    expected = winners(asyncio.run(burst(event, [1, 2])))
+    initial = asyncio.run(burst(event, [1, 2]))
+    assert all(r[1] == 202 for r in initial)
+    wait_for_results(event, 2)
+    expected = db_winners(event)
     check_final(event, expected, 3)
     owned = int(
         sql(f"SELECT id FROM issued_coupon WHERE coupon_id={event} AND user_id=1")
@@ -735,17 +695,20 @@ def restart_all():
     compose("stop", "worker")
     reserved = api(f"{event}/issue", user=3, method="POST")
     assert reserved[0] == 202
-    expected.add((3, reserved[1]["data"]["allocationId"]))
+    third = reserved[1]["data"]["requestId"]
     submit(owned, 1, use_body(key))
     assert status(1, key)["status"] == "UNKNOWN"
     compose("down")
     compose("up", "-d", "--no-build")
     until(lambda: api(f"{event}/stock")[0] == 200, 120)
-    check_final(event, expected, 2)
+    assert finished(event, 3, third)["status"] == "ISSUED"
+    assert expected.issubset(db_winners(event))
+    check_final(event, db_winners(event), 2)
     until(lambda: status(1, key)["status"] == "USED")
     submitted = api(f"{event}/issue", user=4, method="POST")
     assert submitted[0] == 202, submitted
-    check_final(event, expected | {(4, submitted[1]["data"]["allocationId"])}, 1)
+    assert finished(event, 4, submitted[1]["data"]["requestId"])["status"] == "ISSUED"
+    check_final(event, db_winners(event), 1)
     print(
         "PASS recreation of five containers with original volumes and no stock reset",
         flush=True,
@@ -755,7 +718,10 @@ def restart_all():
 def use_load():
     event = campaign(1000)
     users = range(11001, 12001)
-    allocated = winners(asyncio.run(burst(event, users)))
+    rows = asyncio.run(burst(event, users))
+    assert all(r[1] == 202 for r in rows)
+    wait_for_results(event, len(users))
+    allocated = db_winners(event)
     assert len(allocated) == 1000
     check_final(event, allocated, 0)
     records = sql(f"SELECT user_id,id FROM issued_coupon WHERE coupon_id={event}")
@@ -850,26 +816,14 @@ def broker_outage():
     key = uuid.uuid4().hex
     compose("stop", "kafka")
     try:
-        accepted = api(f"{event}/issue", user, method="POST")
-        assert accepted[0] == 202, accepted
-        allocation = accepted[1]["data"]["allocationId"]
-        pending = api(f"{event}/issue-status", user)
-        assert pending == (
-            200,
-            {
-                "success": True,
-                "data": {"allocationId": allocation, "status": "PROCESSING"},
-                "message": None,
-            },
-        )
-        assert all(
-            row["couponId"] != event for row in api(f"users/{user}", user)[1]["data"]
-        )
+        assert issue(event, user, key)[0] == 503
         assert api(f"{owned}/use", user, use_body(key), "POST")[0] == 503
         assert status(user, key)["status"] == "UNKNOWN"
     finally:
         compose("start", "kafka")
-    check_final(event, {(user, allocation)}, 0)
+    until(lambda: len(kafka_offsets("coupon.issue.requests")) == 2, 120)
+    until(lambda: issue(event, user, key)[0] in (200, 202), 60)
+    assert finished(event, user, key)["status"] == "ISSUED"
     submit(owned, user, use_body(key))
     until(lambda: status(user, key)["status"] == "USED")
     assert (
@@ -877,7 +831,7 @@ def broker_outage():
         == "1"
     )
     print(
-        "PASS broker outage: reserved issuance recovered; unacknowledged use retried with the same request",
+        "PASS broker outage: unacknowledged issue/use retried with the same request",
         flush=True,
     )
 
@@ -949,6 +903,7 @@ def main():
         "use-rollback": usage_rollback,
         "two-orders": two_orders,
         "period": issue_boundary,
+        "issue-order": issue_order_recovery,
         "cleanup-gap": cleanup_gap,
         "restart": restart_all,
         "use-load": use_load,

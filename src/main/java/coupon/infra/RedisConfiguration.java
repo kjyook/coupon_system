@@ -14,6 +14,7 @@ class RedisConfiguration {
             @Value("${REDIS_HOST:localhost}") String host, @Value("${REDIS_PORT:6379}") int port) {
         var config = new JedisPoolConfig();
         config.setMaxTotal(48);
+        config.setMaxWait(java.time.Duration.ofMillis(250));
         config.setTestOnBorrow(true);
         return new JedisPool(config, host, port, 3000);
     }

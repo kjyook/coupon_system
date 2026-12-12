@@ -5,10 +5,13 @@ import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 
 public final class Events {
+    public static final String ISSUE_REQUEST = "coupon.issue.requests";
     public static final String ISSUE = "coupon.issue";
     public static final String USE = "coupon.use";
     public static final String ISSUE_DLT = ISSUE + ".dlt";
     public static final String USE_DLT = USE + ".dlt";
+
+    public record Issue(long couponId, long userId, String requestId) {}
 
     public record Allocation(long couponId, long userId, String allocationId, long allocatedAt) {}
 
@@ -16,10 +19,10 @@ public final class Events {
         public String key() {
             return userId + "/" + requestId;
         }
+    }
 
-        public static boolean validRequestId(String requestId) {
-            return requestId != null && requestId.matches("[a-zA-Z0-9_-]{1,64}");
-        }
+    public static boolean validRequestId(String requestId) {
+        return requestId != null && requestId.matches("[a-zA-Z0-9_-]{1,64}");
     }
 
     public record Message(
@@ -29,10 +32,6 @@ public final class Events {
 
     public static LocalDateTime utc(long millis) {
         return LocalDateTime.ofInstant(Instant.ofEpochMilli(millis), ZoneOffset.UTC);
-    }
-
-    public static long millis(LocalDateTime utc) {
-        return utc.toInstant(ZoneOffset.UTC).toEpochMilli();
     }
 
     private Events() {}

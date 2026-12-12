@@ -20,8 +20,6 @@ public class Coupon {
     public int validDays;
     public LocalDateTime startDate;
     public LocalDateTime endDate;
-    public boolean stockPrepared;
-    public boolean stockPublished;
 
     public long discount(long amount) {
         long discounted =

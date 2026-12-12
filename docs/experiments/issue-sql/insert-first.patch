@@ -1,0 +1,62 @@
+--- a/src/main/java/coupon/repository/IssuedCouponRepository.java
++++ b/src/main/java/coupon/repository/IssuedCouponRepository.java
+@@ -3,6 +3,7 @@
+ import coupon.model.CouponViews.WalletCoupon;
+ import coupon.model.Events;
+ import org.springframework.dao.DataAccessException;
++import org.springframework.dao.DuplicateKeyException;
+ import org.springframework.jdbc.core.JdbcTemplate;
+ import org.springframework.jdbc.support.GeneratedKeyHolder;
+ import org.springframework.stereotype.Repository;
+@@ -67,6 +68,24 @@
+         return java.util.Objects.requireNonNull(generated.getKey()).longValue();
+     }
+ 
++    public record IssueInsert(long issuedCouponId, boolean alreadyIssued) {}
++
++    public IssueInsert insertOrFindDuplicate(Events.Allocation allocation, int validDays) {
++        try {
++            return new IssueInsert(insert(allocation, validDays), false);
++        } catch (DuplicateKeyException conflict) {
++            // A collision on the generated allocation ID must not be reported as a user duplicate.
++            var original = db.queryForList("""
++                    SELECT owned.id FROM issued_coupon owned
++                    LEFT JOIN issued_coupon collision ON collision.allocation_id=?
++                    WHERE owned.coupon_id=? AND owned.user_id=? AND collision.id IS NULL
++                    FOR SHARE
++                    """, Long.class, allocation.allocationId(), allocation.couponId(), allocation.userId());
++            if (original.isEmpty()) throw conflict;
++            return new IssueInsert(original.get(0), true);
++        }
++    }
++
+     public Optional<OwnedCoupon> lockForUse(long issuedCouponId) {
+         try {
+             return db.query("SELECT * FROM issued_coupon WHERE id=? FOR UPDATE NOWAIT",
+--- a/src/main/java/coupon/service/IssueDecisionService.java
++++ b/src/main/java/coupon/service/IssueDecisionService.java
+@@ -61,18 +61,17 @@
+             requests.record(request, source, "NOT_OPEN", null);
+             return null;
+         }
+-        var previous = issued.findAllocation(request.couponId(), request.userId());
+-        if (previous.isPresent()) {
+-            requests.record(request, source, "DUPLICATE", previous.get().issuedCouponId());
++        var allocation = new Events.Allocation(request.couponId(), request.userId(),
++                UUID.randomUUID().toString(), source.acceptedMs());
++        var result = issued.insertOrFindDuplicate(allocation, campaign.validDays);
++        if (result.alreadyIssued()) {
++            requests.record(request, source, "DUPLICATE", result.issuedCouponId());
+             return null;
+         }
+-        var allocation = new Events.Allocation(request.couponId(), request.userId(),
+-                UUID.randomUUID().toString(), source.acceptedMs());
+-        long issuedCouponId = issued.insert(allocation, campaign.validDays);
+         if (!campaigns.incrementIssuedQuantity(request.couponId())) {
+             throw new IllegalStateException("발급 한도 불일치");
+         }
+-        requests.record(request, source, "ISSUED", issuedCouponId);
++        requests.record(request, source, "ISSUED", result.issuedCouponId());
+         return campaign.issuedQuantity + 1 == campaign.totalQuantity ? Reason.SOLD_OUT : null;
+     }
+ }

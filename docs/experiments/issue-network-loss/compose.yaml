@@ -1,0 +1,30 @@
+x-settings: &settings
+  SPRING_APPLICATION_JSON: '{"spring":{"kafka":{"consumer":{"properties":{"session.timeout.ms":"10000","heartbeat.interval.ms":"2000"}}}}}'
+services:
+  mysql:
+    networks: [storage]
+  kafka:
+    networks: [broker]
+  redis:
+    networks: [storage]
+  api:
+    image: coupon-it-split-base
+    networks: [broker, storage]
+  worker:
+    image: coupon-it-split-worker
+    networks: [broker, storage]
+    environment:
+      <<: *settings
+      LAB_ROLE: A
+  worker-b:
+    extends:
+      file: compose.yaml
+      service: worker
+    image: coupon-it-split-worker
+    networks: [broker, storage]
+    environment:
+      <<: *settings
+      LAB_ROLE: B
+networks:
+  broker: {}
+  storage: {}

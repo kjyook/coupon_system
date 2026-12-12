@@ -43,7 +43,7 @@ public class CouponFulfillmentService {
     public void registerUse(Events.Message message) {
         var use = messages.read(message.value(), Events.Use.class);
         if (use == null || use.userId() <= 0 || use.issuedCouponId() <= 0
-                || use.orderId() <= 0 || use.orderAmount() <= 0 || !Events.Use.validRequestId(use.requestId())) {
+                || use.orderId() <= 0 || use.orderAmount() <= 0 || !Events.validRequestId(use.requestId())) {
             throw new IllegalArgumentException("잘못된 사용 요청");
         }
         if (!messages.isOriginalUsePartition(message, use)) {
@@ -72,8 +72,7 @@ public class CouponFulfillmentService {
             return;
         }
 
-        var issuedAt = campaigns.currentTime();
-        issuedCoupons.insert(allocation, issuedAt, issuedAt.plusDays(validDays));
+        issuedCoupons.insert(allocation, validDays);
         if (!campaigns.incrementIssuedQuantity(allocation.couponId())) {
             throw new IllegalStateException("발급 한도 불일치");
         }
