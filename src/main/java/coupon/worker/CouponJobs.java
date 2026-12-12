@@ -1,6 +1,5 @@
 package coupon.worker;
 
-import coupon.service.CouponCampaignService;
 import coupon.service.CouponProcessingService;
 import coupon.service.KafkaLogCleanupService;
 import org.springframework.context.annotation.Profile;
@@ -10,22 +9,15 @@ import org.springframework.stereotype.Component;
 @Component
 @Profile("worker")
 class CouponJobs {
-    private final CouponCampaignService campaigns;
     private final CouponProcessingService processing;
     private final KafkaLogCleanupService cleanup;
 
-    CouponJobs(CouponCampaignService campaigns, CouponProcessingService processing, KafkaLogCleanupService cleanup) {
-        this.campaigns = campaigns;
+    CouponJobs(CouponProcessingService processing, KafkaLogCleanupService cleanup) {
         this.processing = processing;
         this.cleanup = cleanup;
     }
 
-    @Scheduled(fixedDelay = 2000)
-    void prepareCampaigns() {
-        campaigns.prepareNewEvents();
-    }
-
-    @Scheduled(fixedDelay = 50)
+    @Scheduled(fixedDelay = 1000)
     void forwardAllocations() {
         processing.forwardAllocations();
     }

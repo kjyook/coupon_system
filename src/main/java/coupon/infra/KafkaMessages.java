@@ -28,6 +28,10 @@ public class KafkaMessages {
         this.producer = producer;
     }
 
+    public void publishIssue(Events.Issue request) {
+        send(Events.ISSUE_REQUEST, Long.toString(request.couponId()), request);
+    }
+
     public void publishAllocation(Events.Allocation allocation) {
         send(Events.ISSUE, allocation.allocationId(), allocation);
     }

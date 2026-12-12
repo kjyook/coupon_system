@@ -2,6 +2,9 @@ package coupon.controller;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
 import coupon.model.Coupon;
+import coupon.model.Events;
+import org.springframework.http.CacheControl;
+import org.springframework.http.ResponseEntity;
 import coupon.service.CouponQueryService;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.context.annotation.Profile;
@@ -46,6 +49,22 @@ class CouponQueryController {
                 result.status(), result.issuedCouponId(), result.allocationId()));
     }
 
+    @GetMapping("/{id}/issue-requests/{requestId}")
+    ResponseEntity<ApiResponse> receipt(@PathVariable("id") long couponId, @PathVariable("requestId") String requestId,
+                                        @RequestHeader("X-User-Id") long userId) {
+        requirePositive(couponId);
+        requirePositive(userId);
+        if (!Events.validRequestId(requestId)) throw new ApiException(400, "올바른 접수 번호가 필요합니다.");
+        return queries.receipt(new Events.Issue(couponId, userId, requestId))
+                .map(result -> ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                        .body(ApiResponse.ok(result)))
+                .orElseGet(() -> ResponseEntity.accepted().header("Retry-After", "1")
+                        .cacheControl(CacheControl.noStore())
+                        .body(ApiResponse.ok(new PendingLookup(requestId, "UNCONFIRMED"))));
+    }
+
+    private record PendingLookup(String requestId, String status) {}
+
     @GetMapping("/users/{id}")
     ApiResponse wallet(@PathVariable("id") long ownerId, @RequestHeader("X-User-Id") long userId) {
         requirePositive(userId);
@@ -86,7 +105,7 @@ class CouponQueryController {
 
     @JsonInclude(JsonInclude.Include.NON_NULL)
     private record IssueStatusResponse(
-            CouponQueryService.IssueState status, Long issuedCouponId, String allocationId) {}
+            String status, Long issuedCouponId, String allocationId) {}
 
     private record UnknownUseResponse(String requestId, String status) {}
 }

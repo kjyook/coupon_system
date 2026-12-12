@@ -1,50 +1,37 @@
 package coupon.service;
 
+import coupon.infra.CampaignCache;
 import coupon.infra.KafkaMessages;
-import coupon.infra.RedisCouponStock;
-import coupon.model.CouponNotFoundException;
 import coupon.model.CouponRuleException;
-import coupon.model.CouponStockNotReadyException;
+import coupon.model.CouponViews.IssueResult;
 import coupon.model.Events;
-import coupon.repository.CouponRepository;
+import coupon.repository.IssueRequestRepository;
 import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Service;
-
-import static coupon.model.CouponRuleException.Reason.*;
 
 @Service
 @Profile("api")
 public class CouponCommandService {
-    private final RedisCouponStock stock;
-    private final CouponRepository coupons;
+    private final CampaignCache closures;
+    private final IssueRequestRepository requests;
     private final KafkaMessages messages;
 
-    public CouponCommandService(RedisCouponStock stock, CouponRepository coupons, KafkaMessages messages) {
-        this.stock = stock;
-        this.coupons = coupons;
+    public CouponCommandService(CampaignCache closures, IssueRequestRepository requests, KafkaMessages messages) {
+        this.closures = closures;
+        this.requests = requests;
         this.messages = messages;
     }
 
-    public String requestIssue(long couponId, long userId) {
-        var reservation = stock.reserve(couponId, userId);
-        return switch (reservation.status()) {
-            case RESERVED -> reservation.allocationId();
-            case DUPLICATE -> throw new CouponRuleException(DUPLICATE_ISSUE);
-            case EXHAUSTED -> throw new CouponRuleException(EXHAUSTED);
-            case OUTSIDE_PERIOD -> throw new CouponRuleException(OUTSIDE_ISSUE_PERIOD);
-            case NOT_DURABLE -> throw new CouponRuleException(ALLOCATION_NOT_DURABLE);
-            case MISSING -> {
-                var coupon = coupons.findById(couponId).orElseThrow(CouponNotFoundException::new);
-                if ("INACTIVE".equals(coupon.status) || "EXPIRED".equals(coupon.status)) {
-                    throw new CouponRuleException(OUTSIDE_ISSUE_PERIOD);
-                }
-                throw new CouponStockNotReadyException();
+    public IssueResult requestIssue(Events.Issue issue, boolean recoverPrevious) {
+        if (closures.reason(issue.couponId()) != null) {
+            if (recoverPrevious) {
+                var original = requests.find(issue);
+                if (original.isPresent()) return original.get();
             }
-            case UNRECOGNIZED -> {
-                if (!coupons.existsById(couponId)) throw new CouponNotFoundException();
-                throw new CouponStockNotReadyException();
-            }
-        };
+            throw new CouponRuleException(CouponRuleException.Reason.EVENT_CLOSED);
+        }
+        messages.publishIssue(issue);
+        return IssueResult.pending(issue.requestId());
     }
 
     public void requestUse(Events.Use use) {

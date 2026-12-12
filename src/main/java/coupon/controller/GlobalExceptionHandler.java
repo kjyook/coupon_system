@@ -2,7 +2,6 @@ package coupon.controller;
 
 import coupon.model.CouponNotFoundException;
 import coupon.model.CouponRuleException;
-import coupon.model.CouponStockNotReadyException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.ResponseEntity;
@@ -23,10 +22,8 @@ class GlobalExceptionHandler {
     @ExceptionHandler(CouponRuleException.class)
     ResponseEntity<ApiResponse> couponRule(CouponRuleException e) {
         int status = switch (e.reason()) {
-            case DUPLICATE_ISSUE, EXHAUSTED -> 409;
-            case OUTSIDE_ISSUE_PERIOD -> 400;
+            case EVENT_CLOSED -> 409;
             case WALLET_FORBIDDEN -> 403;
-            case ALLOCATION_NOT_DURABLE -> 503;
         };
         return ResponseEntity.status(status).body(ApiResponse.error(e.getMessage()));
     }
@@ -34,11 +31,6 @@ class GlobalExceptionHandler {
     @ExceptionHandler(CouponNotFoundException.class)
     ResponseEntity<ApiResponse> couponNotFound(CouponNotFoundException e) {
         return ResponseEntity.status(404).body(ApiResponse.error(e.getMessage()));
-    }
-
-    @ExceptionHandler(CouponStockNotReadyException.class)
-    ResponseEntity<ApiResponse> stockNotReady(CouponStockNotReadyException e) {
-        return ResponseEntity.status(503).body(ApiResponse.error(e.getMessage()));
     }
 
     @ExceptionHandler({

@@ -9,6 +9,12 @@ public final class CouponViews {
             long issuedCouponId, long couponId, String name, String allocationId,
             LocalDateTime issuedAt, LocalDateTime expiredAt, LocalDateTime usedAt, String status) {}
 
+    public record IssueResult(String requestId, String status, Long issuedCouponId, LocalDateTime acceptedAt) {
+        public static IssueResult pending(String requestId) {
+            return new IssueResult(requestId, "PROCESSING", null, null);
+        }
+    }
+
     public record UseResult(
             String requestId, long issuedCouponId, long orderId, long orderAmount,
             String status, String reason, Long discountAmount, Long finalAmount,

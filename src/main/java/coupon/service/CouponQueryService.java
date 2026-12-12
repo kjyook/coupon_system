@@ -1,13 +1,15 @@
 package coupon.service;
 
-import coupon.infra.RedisCouponStock;
+import coupon.infra.CampaignCache;
 import coupon.model.Coupon;
 import coupon.model.CouponNotFoundException;
 import coupon.model.CouponRuleException;
-import coupon.model.CouponStockNotReadyException;
+import coupon.model.CouponViews.IssueResult;
 import coupon.model.CouponViews.UseResult;
 import coupon.model.CouponViews.WalletCoupon;
+import coupon.model.Events;
 import coupon.repository.CouponRepository;
+import coupon.repository.IssueRequestRepository;
 import coupon.repository.IssuedCouponRepository;
 import coupon.repository.UseRequestRepository;
 import org.springframework.context.annotation.Profile;
@@ -15,7 +17,6 @@ import org.springframework.stereotype.Service;
 
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 
@@ -25,33 +26,35 @@ public class CouponQueryService {
     private final CouponRepository coupons;
     private final IssuedCouponRepository issuedCoupons;
     private final UseRequestRepository useRequests;
-    private final RedisCouponStock stock;
+    private final CampaignCache closures;
+    private final IssueRequestRepository issueRequests;
 
     public CouponQueryService(
             CouponRepository coupons, IssuedCouponRepository issuedCoupons,
-            UseRequestRepository useRequests, RedisCouponStock stock) {
+            UseRequestRepository useRequests, CampaignCache closures, IssueRequestRepository issueRequests) {
         this.coupons = coupons;
         this.issuedCoupons = issuedCoupons;
         this.useRequests = useRequests;
-        this.stock = stock;
+        this.closures = closures;
+        this.issueRequests = issueRequests;
     }
 
     public List<AvailableCoupon> available() {
-        var entries = new ArrayList<AvailableCoupon>();
-        for (Coupon coupon : coupons.findAvailableAt(LocalDateTime.now(ZoneOffset.UTC))) {
-            int remaining = remaining(coupon.id);
-            if (remaining > 0) entries.add(new AvailableCoupon(coupon, remaining));
-        }
-        return entries;
+        return coupons.findAvailableAt(LocalDateTime.now(ZoneOffset.UTC)).stream()
+                .map(c -> new AvailableCoupon(c, c.totalQuantity - c.issuedQuantity)).toList();
     }
 
     public int remaining(long couponId) {
-        try {
-            return stock.remaining(couponId);
-        } catch (CouponStockNotReadyException notReady) {
-            requireExistingCoupon(couponId);
-            throw notReady;
-        }
+        Integer cached = closures.displayStock(couponId);
+        if (cached != null) return cached;
+        var coupon = coupons.findById(couponId).orElseThrow(CouponNotFoundException::new);
+        int remaining = coupon.totalQuantity - coupon.issuedQuantity;
+        closures.cacheDisplayStock(couponId, remaining);
+        return remaining;
+    }
+
+    public Optional<IssueResult> receipt(Events.Issue request) {
+        return issueRequests.find(request);
     }
 
     public IssueStatus issueStatus(long couponId, long userId) {
@@ -59,17 +62,12 @@ public class CouponQueryService {
         if (issued.isPresent()) {
             var allocation = issued.get();
             return new IssueStatus(
-                    IssueState.ISSUED, allocation.issuedCouponId(), allocation.allocationId());
+                    "ISSUED", allocation.issuedCouponId(), allocation.allocationId());
         }
 
-        try {
-            String allocationId = stock.allocation(couponId, userId);
-            if (allocationId == null) return new IssueStatus(IssueState.NOT_APPLIED, null, null);
-            return new IssueStatus(IssueState.PROCESSING, null, allocationId);
-        } catch (CouponStockNotReadyException notReady) {
-            requireExistingCoupon(couponId);
-            throw notReady;
-        }
+        requireExistingCoupon(couponId);
+        var state = issueRequests.latestState(couponId, userId).orElse("UNCONFIRMED");
+        return new IssueStatus(state, null, null);
     }
 
     public List<WalletCoupon> wallet(long ownerId, long userId, boolean usableOnly) {
@@ -85,9 +83,7 @@ public class CouponQueryService {
         if (!coupons.existsById(couponId)) throw new CouponNotFoundException();
     }
 
-    public enum IssueState { NOT_APPLIED, PROCESSING, ISSUED }
-
-    public record IssueStatus(IssueState status, Long issuedCouponId, String allocationId) {}
+    public record IssueStatus(String status, Long issuedCouponId, String allocationId) {}
 
     public record AvailableCoupon(Coupon coupon, int remaining) {}
 }
