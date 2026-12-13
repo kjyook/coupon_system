@@ -53,6 +53,7 @@ def wait_for_db_lock(blocker):
 def run_round(mode, poll_size, arrival, trial, partition, events):
     a, b, c = events
     verify.ENV["COUPON_ISSUE_MODE"] = mode
+    verify.ENV["COUPON_ISSUE_REUSE"] = "OFF"  # Original four-slot baseline.
     verify.ENV["COUPON_ISSUE_POLL_SIZE"] = str(poll_size)
     verify.compose("stop", "worker")
     start = verify.kafka_offsets(TOPIC)[partition]

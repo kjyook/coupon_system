@@ -1,24 +1,24 @@
 --- a/coupon/worker/RingIssueConsumer.java
 +++ b/coupon/worker/RingIssueConsumer.java
-@@ -44,5 +44,5 @@
+@@ -60,5 +60,5 @@
      }
  
 -    @PostConstruct
 +    // The probe drives two real subscriptions and controls the instant of handoff.
      void start() {
-         running = true;
-@@ -86,5 +86,5 @@
-     private record Partition(OffsetWindow window, IssueDispatcher.Assignment assignment) {}
+         log.info("Issue ring reuse={} work={} tracking={} poll={}", reuse, workLimit, trackingLimit, dispatcher.pollSize);
+@@ -126,5 +126,5 @@
+     }
  
 -    private final class Session implements ConsumerRebalanceListener {
 +    final class Session implements ConsumerRebalanceListener {
          private final Consumer<String, String> consumer;
          private final Map<TopicPartition, Partition> partitions = new HashMap<>();
-@@ -116,4 +116,6 @@
+@@ -158,4 +158,6 @@
              onPartitionsRevoked(lost);
          }
 +
-+        OffsetWindow window(TopicPartition tp) { return partitions.get(tp).window(); }
++        OffsetWindow window(TopicPartition tp) { return partitions.get(tp).window; }
  
          private void commitCompleted() {
 --- a/coupon/service/IssueDecisionService.java

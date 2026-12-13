@@ -128,6 +128,7 @@ def main():
                 for mode in modes[block:] + modes[:block]:
                     verify.ENV["LATENCY_WORKER_IMAGE"] = args.parallel_image if mode == "parallel" else f"{verify.PROJECT}-worker"
                     verify.ENV["COUPON_ISSUE_MODE"] = "spring" if mode == "spring" else "ring"
+                    verify.ENV["COUPON_ISSUE_REUSE"] = "OFF"  # Original four-slot baseline.
                     verify.ENV["COUPON_ISSUE_POLL_SIZE"] = "2"
                     verify.compose("-f", "compose.yaml", "-f", override, "up", "-d", "--no-build",
                                    "--no-deps", "--force-recreate", "worker")
