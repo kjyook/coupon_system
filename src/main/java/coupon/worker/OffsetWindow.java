@@ -2,6 +2,8 @@ package coupon.worker;
 
 import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 
+import java.util.ArrayList;
+
 // Only the consumer thread changes head, size and slots. A DB worker completes its own ticket.
 final class OffsetWindow {
     static final class Ticket {
@@ -18,22 +20,47 @@ final class OffsetWindow {
     }
 
     private final Ticket[] slots;
+    private final int workLimit;
+    private final ArrayList<Ticket> active;
     private int head;
     private int size;
 
     OffsetWindow(int capacity) {
-        if (capacity < 1) throw new IllegalArgumentException("capacity");
+        this(capacity, capacity);
+    }
+
+    OffsetWindow(int capacity, int workLimit) {
+        if (workLimit < 1 || workLimit > capacity) throw new IllegalArgumentException("work limit");
         slots = new Ticket[capacity];
+        this.workLimit = workLimit;
+        this.active = workLimit < capacity ? new ArrayList<>(workLimit) : null;
     }
 
     int remaining() {
         return slots.length - size;
     }
 
+    // Only the consumer removes completed tickets from the work budget. The commit
+    // ring keeps the same ticket until Kafka confirms its prefix. Never recycle a
+    // ticket object: a late callback can only change its original assignment/offset.
+    int availableWork() {
+        if (active == null) return remaining();
+        active.removeIf(ticket -> ticket.done);
+        return workLimit - active.size();
+    }
+
+    int tracked() {
+        return size;
+    }
+
     Ticket append(long offset) {
         if (remaining() == 0) throw new IllegalStateException("offset window full");
+        if (active != null && active.size() == workLimit && availableWork() == 0) {
+            throw new IllegalStateException("work limit reached");
+        }
         var ticket = new Ticket(offset);
         slots[(head + size) % slots.length] = ticket;
+        if (active != null) active.add(ticket);
         size++;
         return ticket;
     }
