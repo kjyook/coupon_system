@@ -10,6 +10,32 @@ import java.util.TreeSet;
 import static org.junit.jupiter.api.Assertions.*;
 
 class OffsetWindowTest {
+    @Test void blocked101AllowsLaterWorkUpToTheTrackingLimitWithoutSkippingTheHead() {
+        var window = new OffsetWindow(4096, 32);
+        var head = window.append(101);
+        for (long offset = 102; offset <= 4196; offset++) {
+            assertTrue(window.availableWork() > 0);
+            window.append(offset).complete();
+        }
+        assertEquals(31, window.availableWork());
+        assertEquals(0, window.remaining());
+        assertNull(window.committable());
+        assertThrows(IllegalStateException.class, () -> window.append(4197));
+        head.complete();
+        assertEquals(4197, window.committable().offset());
+        assertEquals(0, window.remaining());
+        window.committed(4197);
+        assertEquals(4096, window.remaining());
+        assertEquals(32, window.availableWork());
+        window.append(4197);
+        assertNull(window.committable());
+    }
+
+    @Test void rejectsInvalidWorkLimits() {
+        assertThrows(IllegalArgumentException.class, () -> new OffsetWindow(3, 0));
+        assertThrows(IllegalArgumentException.class, () -> new OffsetWindow(3, 4));
+    }
+
     @Test void agreesWithTheSmallestUnfinishedOffsetInEveryFourRecordCompletionOrder() {
         checkPermutations(new ArrayList<>(List.of(100L, 101L, 102L, 103L)), 0);
     }
