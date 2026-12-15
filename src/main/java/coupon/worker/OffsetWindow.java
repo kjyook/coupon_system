@@ -2,11 +2,16 @@ package coupon.worker;
 
 import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 
+import org.apache.kafka.common.TopicPartition;
+
 import java.util.ArrayList;
+import java.util.BitSet;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 // Only the consumer thread changes head, size and slots. A DB worker completes its own ticket.
 final class OffsetWindow {
-    static final class Ticket {
+    final class Ticket {
         final long offset;
         private volatile boolean done;
 
@@ -15,13 +20,21 @@ final class OffsetWindow {
         }
 
         void complete() {
-            done = true;
+            if (!done) {
+                done = true;
+                completions.incrementAndGet();
+            }
         }
     }
 
     private final Ticket[] slots;
     private final int workLimit;
     private final ArrayList<Ticket> active;
+    private final AtomicLong completions = new AtomicLong();
+    private long acknowledged;
+    private long snapshot;
+    private boolean pending;
+    private long changedAt;
     private int head;
     private int size;
 
@@ -75,7 +88,43 @@ final class OffsetWindow {
         return new OffsetAndMetadata(next);
     }
 
+    // Called by the consumer thread only. Prefix progress never waits for a checkpoint.
+    OffsetAndMetadata checkpoint(TopicPartition tp, long now) {
+        snapshot = completions.get();
+        var prefix = committable();
+        if (prefix == null) {
+            if (snapshot == acknowledged || size == 0) return null;
+            if (!pending) {
+                pending = true;
+                changedAt = now;
+            }
+            if (snapshot - acknowledged < 100 && now - changedAt < TimeUnit.SECONDS.toNanos(1)) return null;
+        }
+
+        int first = 0;
+        while (first < size && slots[(head + first) % slots.length].done) first++;
+        if (first == size) return prefix;
+        long start = slots[(head + first) % slots.length].offset;
+        // Completion may have raced the prefix scan. A later poll can attach the new hint.
+        if (start != (prefix == null ? slots[head].offset : prefix.offset())) return prefix;
+        int last = size - 1;
+        while (last > first && !slots[(head + last) % slots.length].done) last--;
+        if (first == last) return prefix;
+        var holes = new BitSet();
+        holes.set(0);
+        for (int i = first + 1; i <= last; i++) {
+            var ticket = slots[(head + i) % slots.length];
+            // Kafka offsets can have gaps. Never infer completion for a number not seen.
+            if (ticket.offset - start != i - first) return prefix;
+            if (!ticket.done) holes.set(i - first);
+        }
+        String metadata = IssueCheckpoint.encode(tp, start, last - first + 1, holes);
+        return metadata.isEmpty() ? prefix : new OffsetAndMetadata(start, metadata);
+    }
+
     void committed(long next) {
+        acknowledged = snapshot;
+        pending = false;
         while (size > 0 && slots[head].offset < next) {
             slots[head] = null;
             head = (head + 1) % slots.length;

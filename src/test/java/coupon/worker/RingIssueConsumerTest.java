@@ -115,7 +115,7 @@ class RingIssueConsumerTest {
         };
         var dispatcher = new IssueDispatcher(new KafkaMessages(new ObjectMapper(), null), decisions, null, "ring", 2, 1);
         // Two records occupy the entire poll budget even when the first callback has fired.
-        var consumer = new RingIssueConsumer(factory, dispatcher, RingIssueConsumer.Reuse.WORK, 2, 3);
+        var consumer = new RingIssueConsumer(factory, dispatcher, null, RingIssueConsumer.Reuse.WORK, 2, 3);
         try {
             consumer.start();
             assertTrue(stillPolling.await(5, TimeUnit.SECONDS));

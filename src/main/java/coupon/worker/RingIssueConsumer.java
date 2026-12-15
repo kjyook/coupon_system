@@ -2,6 +2,7 @@ package coupon.worker;
 
 import coupon.infra.KafkaMessages;
 import coupon.model.Events;
+import coupon.repository.ProcessedRecordRepository;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 import org.apache.kafka.clients.consumer.Consumer;
@@ -9,6 +10,7 @@ import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRebalanceListener;
 import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.common.errors.OffsetMetadataTooLarge;
 import org.apache.kafka.common.errors.RebalanceInProgressException;
 import org.apache.kafka.common.errors.RetriableException;
 import org.slf4j.Logger;
@@ -39,6 +41,7 @@ final class RingIssueConsumer {
     private static final Logger log = LoggerFactory.getLogger(RingIssueConsumer.class);
     private final ConsumerFactory<String, String> factory;
     private final IssueDispatcher dispatcher;
+    private final ProcessedRecordRepository records;
     private final int pollSize;
     private final Reuse reuse;
     private final int workLimit;
@@ -47,11 +50,13 @@ final class RingIssueConsumer {
     private volatile boolean running;
 
     RingIssueConsumer(ConsumerFactory<String, String> factory, IssueDispatcher dispatcher,
+                      ProcessedRecordRepository records,
                       @Value("${coupon.issue-reuse:WORK}") Reuse reuse,
                       @Value("${coupon.issue-work-limit:32}") int workLimit,
                       @Value("${coupon.issue-tracking-limit:4096}") int trackingLimit) {
         this.factory = factory;
         this.dispatcher = dispatcher;
+        this.records = records;
         this.pollSize = reuse == Reuse.OFF ? Math.min(dispatcher.pollSize, IssueDispatcher.WINDOW_SIZE) : dispatcher.pollSize;
         this.reuse = reuse;
         this.workLimit = reuse == Reuse.OFF ? IssueDispatcher.WINDOW_SIZE : workLimit;
@@ -105,6 +110,7 @@ final class RingIssueConsumer {
     private final class Partition {
         final OffsetWindow window = new OffsetWindow(trackingLimit, workLimit);
         final IssueDispatcher.Assignment assignment = dispatcher.new Assignment();
+        IssueCheckpoint restored;
         Pause pausedFor;
         long pausedAt;
 
@@ -130,6 +136,7 @@ final class RingIssueConsumer {
     private final class Session implements ConsumerRebalanceListener {
         private final Consumer<String, String> consumer;
         private final Map<TopicPartition, Partition> partitions = new HashMap<>();
+        private boolean checkpointsEnabled = reuse == Reuse.WORK;
         private long retryCommitAfter = System.nanoTime();
 
         Session(Consumer<String, String> consumer) {
@@ -138,9 +145,28 @@ final class RingIssueConsumer {
 
         @Override
         public void onPartitionsAssigned(Collection<TopicPartition> assigned) {
-            for (var tp : assigned) partitions.computeIfAbsent(tp, unused -> new Partition());
+            for (var tp : assigned) {
+                if (partitions.containsKey(tp)) continue;
+                var partition = new Partition();
+                if (checkpointsEnabled) partition.restored = restore(tp);
+                partitions.put(tp, partition);
+            }
             // Assignment changes during poll. Reapply flow control to retained partitions before delivery.
             updateFlowControl();
+        }
+
+        private IssueCheckpoint restore(TopicPartition tp) {
+            try {
+                var position = consumer.committed(java.util.Set.of(tp), Duration.ofSeconds(3)).get(tp);
+                var hint = IssueCheckpoint.decode(tp, position, trackingLimit);
+                if (hint != null && hint.verified(tp, records)) {
+                    log.info("Verified {} completed issues for {} at offset {}", hint.size(), tp, position.offset());
+                    return hint;
+                }
+            } catch (RetriableException | org.springframework.dao.DataAccessException unavailable) {
+                log.warn("Replaying {} without a checkpoint", tp, unavailable);
+            }
+            return null;
         }
 
         @Override
@@ -164,12 +190,18 @@ final class RingIssueConsumer {
             if (System.nanoTime() - retryCommitAfter < 0) return;
             var offsets = new HashMap<TopicPartition, OffsetAndMetadata>();
             partitions.forEach((tp, state) -> {
-                var next = state.window.committable();
+                var next = checkpointsEnabled ? state.window.checkpoint(tp, System.nanoTime())
+                        : state.window.committable();
                 if (next != null) offsets.put(tp, next);
             });
             if (offsets.isEmpty()) return;
             try {
                 consumer.commitSync(offsets, Duration.ofSeconds(3));
+            } catch (OffsetMetadataTooLarge rejected) {
+                if (!checkpointsEnabled) throw rejected;
+                checkpointsEnabled = false;
+                log.warn("Broker rejected issue checkpoint, reverting to prefix commits", rejected);
+                return;
             } catch (RebalanceInProgressException | RetriableException retry) {
                 // Poll for assignment changes. Retain completed tickets until a commit is confirmed.
                 retryCommitAfter = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(200);
@@ -204,6 +236,11 @@ final class RingIssueConsumer {
                 var partition = partitions.get(tp);
                 for (var record : records.records(tp)) {
                     var ticket = partition.window.append(record.offset());
+                    if (partition.restored != null && partition.restored.contains(record.offset())
+                            && partition.assignment.accepting()) {
+                        ticket.complete();
+                        continue;
+                    }
                     partition.assignment.submit(record, ticket::complete);
                 }
             }
