@@ -56,7 +56,8 @@ class RingIssueConsumerTest {
         var calls = new CopyOnWriteArrayList<Long>();
         var owners = new AtomicInteger();
         var decisions = new IssueDecisionService(null, null, null, null, null) {
-            @Override public CampaignCache.Reason decide(Events.Issue request, Events.Message source) {
+            @Override public CampaignCache.Reason decide(List<IssueDecisionService.Entry> batch) {
+                var source = batch.get(0).source();
                 calls.add(source.offset());
                 if (source.offset() == 100) {
                     if (owners.incrementAndGet() == 1) {
@@ -112,9 +113,9 @@ class RingIssueConsumerTest {
             }
             @Override public boolean isAutoCommit() { return false; }
         };
-        var dispatcher = new IssueDispatcher(new KafkaMessages(new ObjectMapper(), null), decisions, null, "ring", 2);
+        var dispatcher = new IssueDispatcher(new KafkaMessages(new ObjectMapper(), null), decisions, null, "ring", 2, 1);
         // Two records occupy the entire poll budget even when the first callback has fired.
-        var consumer = new RingIssueConsumer(factory, dispatcher, RingIssueConsumer.Reuse.WORK, 2, 3);
+        var consumer = new RingIssueConsumer(factory, dispatcher, null, RingIssueConsumer.Reuse.WORK, 2, 3);
         try {
             consumer.start();
             assertTrue(stillPolling.await(5, TimeUnit.SECONDS));

@@ -6,7 +6,12 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
 
 import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 
 @Repository
 public class IssueRequestRepository {
@@ -32,11 +37,31 @@ public class IssueRequestRepository {
                 """, String.class, couponId, userId).stream().findFirst();
     }
 
-    public void record(Events.Issue request, Events.Message source, String state, Long issuedCouponId) {
+    public Set<Events.Issue> recorded(long couponId, List<Events.Issue> requests) {
+        var args = new ArrayList<Object>();
+        args.add(couponId);
+        for (var request : requests) Collections.addAll(args, request.userId(), request.requestId());
+        var seen = new HashSet<Events.Issue>();
+        db.query("SELECT user_id,request_id FROM issue_request WHERE coupon_id=? AND (user_id,request_id) IN ("
+                        + String.join(",", Collections.nCopies(requests.size(), "(?,?)")) + ")",
+                rs -> { seen.add(new Events.Issue(couponId, rs.getLong(1), rs.getString(2))); }, args.toArray());
+        return seen;
+    }
+
+    public record Decision(Events.Issue request, Events.Message source, String state, Long ownedId) {}
+
+    public void recordAll(List<Decision> decisions) {
+        if (decisions.isEmpty()) return;
+        var args = new ArrayList<Object>();
+        for (var decision : decisions) {
+            var r = decision.request();
+            var source = decision.source();
+            Collections.addAll(args, r.couponId(), r.userId(), r.requestId(), decision.state(), decision.ownedId(),
+                    source.partition(), source.offset(), Events.utc(source.acceptedMs()));
+        }
         db.update("""
                 INSERT INTO issue_request(coupon_id,user_id,request_id,state,issued_coupon_id,
-                    source_partition,source_offset,accepted_at) VALUES(?,?,?,?,?,?,?,?)
-                """, request.couponId(), request.userId(), request.requestId(), state, issuedCouponId,
-                source.partition(), source.offset(), Events.utc(source.acceptedMs()));
+                    source_partition,source_offset,accepted_at) VALUES
+                """ + String.join(",", Collections.nCopies(decisions.size(), "(?,?,?,?,?,?,?,?)")), args.toArray());
     }
 }

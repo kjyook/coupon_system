@@ -1,7 +1,6 @@
 package coupon.service;
 
 import coupon.infra.CampaignCache.Reason;
-import coupon.model.Coupon;
 import coupon.model.Events;
 import coupon.repository.CampaignRepository;
 import coupon.repository.CouponRepository;
@@ -12,7 +11,12 @@ import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
-import java.util.UUID;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Objects;
 
 @Service
 @Profile("worker")
@@ -32,46 +36,71 @@ public class IssueDecisionService {
         this.records = records;
     }
 
-    // The listener publishes the cache hint only after this transaction commits.
-    @Transactional
-    public Reason decide(Events.Issue request, Events.Message source) {
-        var campaign = coupons.lockById(request.couponId());
-        Reason closed = null;
-        if (campaign.isPresent()) {
-            Coupon coupon = campaign.get();
-            if (coupon.issuedQuantity >= coupon.totalQuantity) closed = Reason.SOLD_OUT;
-            else if (!Events.utc(source.acceptedMs()).isBefore(coupon.endDate)) closed = Reason.ENDED;
-        }
-        if (requests.find(request).isEmpty()) {
-            if (campaign.isEmpty()) {
-                requests.record(request, source, "NOT_FOUND", null);
-            } else if (closed != null) {
-                requests.record(request, source, "CLOSED", null);
-            } else {
-                closed = issueIfEligible(request, source, campaign.get());
-            }
-        }
-        records.markStored(source);
-        return closed;
-    }
+    public static final int MAX_BATCH = 32;
+    public record Entry(Events.Issue request, Events.Message source) {}
 
-    private Reason issueIfEligible(Events.Issue request, Events.Message source, Coupon campaign) {
-        var accepted = Events.utc(source.acceptedMs());
-        if ("INACTIVE".equals(campaign.status) || accepted.isBefore(campaign.startDate)) {
-            requests.record(request, source, "NOT_OPEN", null);
-            return null;
+    // One transaction for one FIFO prefix. Replayed records still need their own cleanup proof.
+    @Transactional
+    public Reason decide(List<Entry> batch) {
+        if (batch.isEmpty() || batch.size() > MAX_BATCH) throw new IllegalArgumentException("invalid batch size");
+        long id = batch.get(0).request().couponId();
+        int partition = batch.get(0).source().partition();
+        long previous = -1;
+        var users = new LinkedHashSet<Long>();
+        for (var entry : batch) {
+            var source = entry.source();
+            if (entry.request().couponId() != id || source.partition() != partition
+                    || !Events.ISSUE_REQUEST.equals(source.topic()) || source.offset() <= previous) {
+                throw new IllegalArgumentException("expected one ordered coupon lane");
+            }
+            previous = source.offset();
+            users.add(entry.request().userId());
         }
-        var allocation = new Events.Allocation(request.couponId(), request.userId(),
-                UUID.randomUUID().toString(), source.acceptedMs());
-        var result = issued.insertOrFindDuplicate(allocation, campaign.validDays);
-        if (result.alreadyIssued()) {
-            requests.record(request, source, "DUPLICATE", result.issuedCouponId());
-            return null;
+
+        var coupon = coupons.lockById(id).orElse(null);
+        var seen = new HashSet<>(requests.recorded(id, batch.stream().map(Entry::request).toList()));
+        var owners = new HashMap<Long, Long>();
+        if (coupon != null && coupon.issuedQuantity < coupon.totalQuantity) {
+            owners.putAll(issued.findOwners(id, users));
         }
-        if (!campaigns.incrementIssuedQuantity(request.couponId())) {
-            throw new IllegalStateException("발급 한도 불일치");
+        var winners = new LinkedHashSet<Long>();
+        var results = new LinkedHashMap<Entry, String>();
+        Reason closure = null;
+        for (var entry : batch) {
+            var request = entry.request();
+            var at = Events.utc(entry.source().acceptedMs());
+            if (coupon != null) {
+                if (coupon.issuedQuantity + winners.size() >= coupon.totalQuantity) closure = Reason.SOLD_OUT;
+                else if (!at.isBefore(coupon.endDate)) closure = Reason.ENDED;
+            }
+            if (!seen.add(request)) continue;
+            String state;
+            if (coupon == null) state = "NOT_FOUND";
+            else if (closure == Reason.SOLD_OUT || !at.isBefore(coupon.endDate)) state = "CLOSED";
+            else if ("INACTIVE".equals(coupon.status) || at.isBefore(coupon.startDate)) state = "NOT_OPEN";
+            else if (owners.containsKey(request.userId()) || !winners.add(request.userId())) state = "DUPLICATE";
+            else state = "ISSUED";
+            results.put(entry, state);
         }
-        requests.record(request, source, "ISSUED", result.issuedCouponId());
-        return campaign.issuedQuantity + 1 == campaign.totalQuantity ? Reason.SOLD_OUT : null;
+
+        if (!winners.isEmpty()) {
+            issued.insertWinners(id, winners, coupon.validDays);
+            // Resolve real IDs, including duplicates pointing to a winner earlier in this batch.
+            owners.putAll(issued.findOwners(id, winners));
+            if (!campaigns.incrementIssuedQuantity(id, winners.size())) {
+                throw new IllegalStateException("발급 한도 불일치");
+            }
+            if (coupon.issuedQuantity + winners.size() == coupon.totalQuantity) closure = Reason.SOLD_OUT;
+        }
+        requests.recordAll(results.entrySet().stream().map(row -> {
+            Entry item = row.getKey();
+            Long owned = switch (row.getValue()) {
+                case "ISSUED", "DUPLICATE" -> Objects.requireNonNull(owners.get(item.request().userId()));
+                default -> null;
+            };
+            return new IssueRequestRepository.Decision(item.request(), item.source(), row.getValue(), owned);
+        }).toList());
+        records.markAllStored(batch.stream().map(Entry::source).toList());
+        return closure;
     }
 }

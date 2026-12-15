@@ -18,9 +18,14 @@ public class CampaignRepository {
     }
 
     public boolean incrementIssuedQuantity(long couponId) {
+        return incrementIssuedQuantity(couponId, 1);
+    }
+
+    public boolean incrementIssuedQuantity(long couponId, int count) {
+        if (count < 1) throw new IllegalArgumentException("empty issuance");
         return db.update("""
-                UPDATE coupon SET status=IF(issued_quantity+1=total_quantity,'EXHAUSTED',status),
-                    issued_quantity=issued_quantity+1 WHERE id=? AND issued_quantity<total_quantity
-                """, couponId) == 1;
+                UPDATE coupon SET status=IF(issued_quantity+?=total_quantity,'EXHAUSTED',status),
+                    issued_quantity=issued_quantity+? WHERE id=? AND issued_quantity+?<=total_quantity
+                """, count, count, couponId, count) == 1;
     }
 }

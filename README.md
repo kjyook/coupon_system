@@ -11,15 +11,19 @@
 | MySQL | 신청 결과·사용자별 발급·발급 수량·처리 위치를 한 트랜잭션에 기록한다. 쿠폰함과 할인 이력도 여기서 조회한다. |
 | Redis | 확정된 행사 마감과 화면용 잔여 수량을 캐시한다. 마감이 알려진 행사의 신규 신청을 Kafka 앞에서 돌려보낸다. |
 
-신규 발급 워커는 쿠폰 ID별 대기열에서 한 건씩 꺼내 공용 처리 스레드 4개에 배정한다. 기본 `ring` 모드의 `WORK` 설정은 파티션당 미완료 작업을 최대 32건, Kafka 커밋을 확인하기 전의 위치를 최대 4,096건 보관한다. 같은 파티션의 101번이 막혀도 102~132번이 끝나면 작업 자리를 다시 써서 133번 이후를 처리한다. 커밋은 101번 앞에서 기다린다. [한도와 장애 복구](docs/DESIGN.md#d019-완료된-발급-작업의-자리-재사용)
+신규 발급 워커는 공용 스레드 4개로 서로 다른 쿠폰을 병렬 처리한다. 같은 쿠폰은 이미 대기 중인 신청을 앞에서 최대 32건 꺼내 한 번의 MySQL 트랜잭션에서 순서대로 판정한다. 한 명만 있으면 바로 시작한다. [배치 처리와 복구 검증](docs/ISSUE-BATCH.md)
+
+기본 `ring` 모드의 `WORK` 설정은 파티션당 미완료 작업을 최대 32건, Kafka 커밋을 확인하기 전의 위치를 최대 4,096건 보관한다. 같은 파티션의 101번이 막혀도 102~132번이 끝나면 작업 자리를 다시 써서 133번 이후를 처리한다. 재시작 위치는 101에 두고 그 뒤의 완료 정보만 Kafka 커밋 메타데이터에 갱신한다. [한도와 장애 복구](docs/DESIGN.md#d019-완료된-발급-작업의-자리-재사용)
 
 | Compose 환경 변수 | 기본값 | 의미 |
 | --- | --- | --- |
+| `COUPON_ISSUE_POLL_SIZE` | 16 | 한 번에 받는 최대 건수. OFF의 실제 상한은 4건 |
+| `COUPON_ISSUE_BATCH_SIZE` | 32 | 같은 쿠폰에 대해 한 번에 판정할 신청 수의 상한 |
 | `COUPON_ISSUE_REUSE` | `WORK` | `OFF`로 바꾸면 작업과 커밋 추적에 기존 4칸을 함께 사용한다. |
 | `COUPON_ISSUE_WORK_LIMIT` | 32 | 행사별로 실행 중이거나 대기 중인 작업을 파티션 단위로 합한 한도 |
 | `COUPON_ISSUE_TRACKING_LIMIT` | 4096 | 완료 후 커밋을 기다리는 건을 포함한 파티션별 추적 한도 |
 
-`WORK`에서는 poll 상한 ≤ 작업 한도 ≤ 추적 한도로 설정한다. 비교용 Spring 모드는 같은 발급 코드로 수동 승인과 `asyncAcks`를 사용한다. 전체 서비스를 기동한 뒤 `COUPON_ISSUE_MODE=spring COUPON_ISSUE_POLL_SIZE=4 docker compose up -d --build worker`로 워커를 비교 모드로 전환한다. 기본 poll 상한은 2건이고 지원 범위는 1~4건이다. [모드별 실험](docs/experiments/issue-offset/compare.py) · [행사별 병렬 처리 설계](docs/DESIGN.md#d018-행사별-순차-실행과-파티션별-재시작-위치)
+`WORK`에서는 poll 상한 ≤ 작업 한도 ≤ 추적 한도로 설정한다. 비교용 Spring 모드는 같은 발급 코드로 수동 승인과 `asyncAcks`를 사용한다. 전체 서비스를 기동한 뒤 `COUPON_ISSUE_MODE=spring COUPON_ISSUE_POLL_SIZE=4 docker compose up -d --build worker`로 워커를 비교 모드로 전환한다. poll과 배치 상한은 각각 1~32건으로 설정한다. [모드별 실험](docs/experiments/issue-offset/compare.py) · [행사별 병렬 처리 설계](docs/DESIGN.md#d018-행사별-순차-실행과-파티션별-재시작-위치)
 
 ## 실행
 
@@ -99,10 +103,13 @@ export COMPOSE_PROJECT_NAME=coupon-it-local API_PORT=48081 MYSQL_PORT=43307 REDI
 docker compose up -d --build
 python3 scripts/verify.py
 python3 docs/experiments/issue-offset/verify_reuse.py
+python3 docs/experiments/issue-offset/verify_batch.py
 docker compose down
 ```
 
 `verify_reuse.py`는 기본 WORK 설정에서 A 한 건을 잠그고 같은 파티션의 B 64건을 처리한다. 잠금을 그대로 해제하는 경우와 워커를 강제 종료한 뒤 재시작하는 경우를 검증한다.
+
+기본 WORK 설정에서 `verify_batch.py`는 개별 요청 오류와 워커·MySQL·Kafka 강제 종료를 재현한다. 테스트용 MySQL 제약 조건과 트리거를 만들고 제거하므로 위의 격리된 프로젝트에서만 실행한다.
 
 개별 시나리오는 `python3 scripts/verify.py concurrency period issue-order`처럼 실행한다. 동시 신청 시험은 실제 Kafka 오프셋과 당첨자를 대조하고, 순서 복구 시험은 첫 신청의 DB 저장만 반복 실패시켜 뒤 신청이 마지막 장을 먼저 가져가는지 검사한다. 로컬 Compose의 Kafka는 단일 브로커다.
 

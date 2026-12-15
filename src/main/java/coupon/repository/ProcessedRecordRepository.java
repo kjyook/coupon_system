@@ -5,6 +5,8 @@ import org.springframework.context.annotation.Profile;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
 
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
 @Repository
@@ -17,10 +19,17 @@ public class ProcessedRecordRepository {
     }
 
     public void markStored(Events.Message message) {
-        db.update("""
-                INSERT INTO processed_record(topic,partition_id,record_offset) VALUES(?,?,?)
-                ON DUPLICATE KEY UPDATE record_offset=processed_record.record_offset
-                """, message.topic(), message.partition(), message.offset());
+        markAllStored(List.of(message));
+    }
+
+    public void markAllStored(List<Events.Message> sources) {
+        var args = new ArrayList<Object>();
+        for (var source : sources) {
+            Collections.addAll(args, source.topic(), source.partition(), source.offset());
+        }
+        db.update("INSERT INTO processed_record(topic,partition_id,record_offset) VALUES "
+                + String.join(",", Collections.nCopies(sources.size(), "(?,?,?)"))
+                + " ON DUPLICATE KEY UPDATE record_offset=processed_record.record_offset", args.toArray());
     }
 
     public long confirmedBefore(String topic, int partition) {

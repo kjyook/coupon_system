@@ -11,7 +11,13 @@ import org.springframework.stereotype.Repository;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
 import java.util.Optional;
 
 @Repository
@@ -35,6 +41,28 @@ public class IssuedCouponRepository {
     }
 
     public record Allocation(long issuedCouponId, String allocationId) {}
+
+    public Map<Long, Long> findOwners(long couponId, Set<Long> users) {
+        var owners = new HashMap<Long, Long>();
+        if (users.isEmpty()) return owners;
+        var args = new ArrayList<Object>();
+        args.add(couponId);
+        args.addAll(users);
+        db.query("SELECT user_id,id FROM issued_coupon WHERE coupon_id=? AND user_id IN ("
+                        + String.join(",", Collections.nCopies(users.size(), "?")) + ")",
+                rs -> { owners.put(rs.getLong(1), rs.getLong(2)); }, args.toArray());
+        return owners;
+    }
+
+    public void insertWinners(long couponId, Set<Long> winners, int days) {
+        var args = new ArrayList<Object>();
+        for (long user : winners) {
+            Collections.addAll(args, couponId, user, UUID.randomUUID().toString(), days);
+        }
+        String values = "(?,?,?,'ISSUED',UTC_TIMESTAMP(3),TIMESTAMPADD(DAY,?,UTC_TIMESTAMP(3)))";
+        db.update("INSERT INTO issued_coupon(coupon_id,user_id,allocation_id,status,issued_at,expired_at) VALUES "
+                + String.join(",", Collections.nCopies(winners.size(), values)), args.toArray());
+    }
 
     public List<WalletCoupon> findWallet(long userId, boolean usableOnly) {
         String query = """
