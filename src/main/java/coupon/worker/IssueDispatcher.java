@@ -4,6 +4,7 @@ import coupon.infra.CampaignCache;
 import coupon.infra.KafkaMessages;
 import coupon.model.Events;
 import coupon.service.IssueDecisionService;
+import coupon.service.IssueDecisionService.Entry;
 import jakarta.annotation.PreDestroy;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.common.record.TimestampType;
@@ -13,7 +14,9 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Component;
 
+import java.sql.SQLException;
 import java.util.ArrayDeque;
+import java.util.List;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.ScheduledFuture;
@@ -30,14 +33,19 @@ final class IssueDispatcher {
     private final KafkaMessages messages;
     private final IssueDecisionService decisions;
     private final CampaignCache cache;
+    private final int batchSize;
 
     IssueDispatcher(KafkaMessages messages, IssueDecisionService decisions, CampaignCache cache,
                     @Value("${coupon.issue-mode:ring}") String mode,
-                    @Value("${coupon.issue-poll-size:2}") int pollSize) {
+                    @Value("${coupon.issue-poll-size:16}") int pollSize,
+                    @Value("${coupon.issue-batch-size:32}") int batchSize) {
         if (!"ring".equals(mode) && !"spring".equals(mode)) {
             throw new IllegalArgumentException("coupon.issue-mode must be ring or spring");
         }
-        if (pollSize < 1 || pollSize > WINDOW_SIZE) throw new IllegalArgumentException("issue poll size must be 1 to 4");
+        if (pollSize < 1 || pollSize > 32 || batchSize < 1 || batchSize > IssueDecisionService.MAX_BATCH) {
+            throw new IllegalArgumentException("poll and batch sizes must be 1 to 32");
+        }
+        this.batchSize = batchSize;
         this.pollSize = pollSize;
         this.messages = messages;
         this.decisions = decisions;
@@ -55,6 +63,8 @@ final class IssueDispatcher {
 
     private static final class Lane {
         final ArrayDeque<Work> queue = new ArrayDeque<>();
+        final ArrayDeque<Integer> segments = new ArrayDeque<>();
+        int failures;
         ScheduledFuture<?> scheduled;
     }
 
@@ -95,29 +105,67 @@ final class IssueDispatcher {
         }
 
         private void run(Lane lane) {
-            Work work;
+            List<Work> batch;
             synchronized (this) {
                 if (closed) return;
-                work = lane.queue.getFirst();
+                if (lane.segments.isEmpty()) lane.segments.add(Math.min(batchSize, lane.queue.size()));
+                batch = lane.queue.stream().limit(lane.segments.getFirst()).toList();
             }
+            CampaignCache.Reason closure;
             try {
-                var closure = decisions.decide(work.request(), work.source());
-                if (closure != null) cache.markClosed(work.request().couponId(), closure);
-                synchronized (this) {
-                    if (closed) return;
-                    work.completed().run();
-                    lane.queue.removeFirst();
-                    if (lane.queue.isEmpty()) lanes.remove(work.request().couponId());
-                    else schedule(lane, 0);
-                }
+                closure = decisions.decide(batch.stream().map(w -> new Entry(w.request(), w.source())).toList());
             } catch (RuntimeException failure) {
-                synchronized (this) {
-                    if (closed) return;
-                    log.warn("Retrying issue partition {} offset {} in 2 seconds",
-                            work.source().partition(), work.source().offset(), failure);
-                    schedule(lane, 2);
+                retry(lane, failure);
+                return;
+            }
+            if (closure != null) {
+                try {
+                    cache.markClosed(batch.get(0).request().couponId(), closure);
+                } catch (RuntimeException failure) {
+                    log.warn("Unable to refresh closed campaign hint after commit", failure);
                 }
             }
+            synchronized (this) {
+                if (closed) return;
+                try {
+                    for (var work : batch) work.completed().run();
+                } catch (RuntimeException failure) {
+                    log.warn("Acknowledgment failed after commit. Replaying the same receipts.", failure);
+                    schedule(lane, 2);
+                    return;
+                }
+                lane.segments.removeFirst();
+                lane.failures = 0;
+                for (int i = 0; i < batch.size(); i++) lane.queue.removeFirst();
+                if (lane.queue.isEmpty()) lanes.remove(batch.get(0).request().couponId());
+                else schedule(lane, 0);
+            }
+        }
+
+        private synchronized void retry(Lane lane, RuntimeException failure) {
+            if (closed) return;
+            int count = lane.segments.getFirst();
+            var first = lane.queue.getFirst();
+            boolean unavailable = databaseUnavailable(failure);
+            if (unavailable) lane.failures = 0;
+            if (!unavailable && ++lane.failures >= 3 && count > 1) {
+                // Always settle the left half before the right. Never bypass an unknown winner.
+                lane.segments.removeFirst();
+                lane.segments.addFirst(count - count / 2);
+                lane.segments.addFirst(count / 2);
+                lane.failures = 0;
+                log.warn("Splitting {} requests starting at offset {}", count, first.source().offset(), failure);
+                schedule(lane, 0);
+                return;
+            }
+            if (count == 1 && lane.failures == 3 && !unavailable) {
+                log.error("Issue blocked: coupon {} partition {} offset {}. Fix before continuing this lane.",
+                        first.request().couponId(), first.source().partition(), first.source().offset(), failure);
+            } else {
+                log.warn("Retrying {} issue requests at partition {} offset {} in 2 seconds",
+                        count, first.source().partition(), first.source().offset(), failure);
+            }
+            schedule(lane, 2);
         }
 
         @Override
@@ -129,6 +177,19 @@ final class IssueDispatcher {
             }
             lanes.clear();
         }
+    }
+
+    static boolean databaseUnavailable(Throwable failure) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof org.springframework.transaction.CannotCreateTransactionException
+                    || cause instanceof org.springframework.dao.DataAccessResourceFailureException
+                    || cause instanceof org.springframework.dao.TransientDataAccessException
+                    || cause instanceof java.sql.SQLNonTransientConnectionException
+                    || cause instanceof java.sql.SQLTransientConnectionException
+                    || cause instanceof SQLException sql && sql.getSQLState() != null
+                    && sql.getSQLState().startsWith("08")) return true;
+        }
+        return false;
     }
 
     private Events.Issue decode(ConsumerRecord<String, String> record) {

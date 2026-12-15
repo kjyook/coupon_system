@@ -39,6 +39,7 @@ final class RingIssueConsumer {
     private static final Logger log = LoggerFactory.getLogger(RingIssueConsumer.class);
     private final ConsumerFactory<String, String> factory;
     private final IssueDispatcher dispatcher;
+    private final int pollSize;
     private final Reuse reuse;
     private final int workLimit;
     private final int trackingLimit;
@@ -51,17 +52,18 @@ final class RingIssueConsumer {
                       @Value("${coupon.issue-tracking-limit:4096}") int trackingLimit) {
         this.factory = factory;
         this.dispatcher = dispatcher;
+        this.pollSize = reuse == Reuse.OFF ? Math.min(dispatcher.pollSize, IssueDispatcher.WINDOW_SIZE) : dispatcher.pollSize;
         this.reuse = reuse;
         this.workLimit = reuse == Reuse.OFF ? IssueDispatcher.WINDOW_SIZE : workLimit;
         this.trackingLimit = reuse == Reuse.OFF ? IssueDispatcher.WINDOW_SIZE : trackingLimit;
-        if (this.workLimit < dispatcher.pollSize || this.workLimit > this.trackingLimit) {
+        if (this.workLimit < pollSize || this.workLimit > this.trackingLimit) {
             throw new IllegalArgumentException("require poll size <= work limit <= tracking limit");
         }
     }
 
     @PostConstruct
     void start() {
-        log.info("Issue ring reuse={} work={} tracking={} poll={}", reuse, workLimit, trackingLimit, dispatcher.pollSize);
+        log.info("Issue ring reuse={} work={} tracking={} poll={}", reuse, workLimit, trackingLimit, pollSize);
         running = true;
         for (int i = 0; i < 2; i++) {
             int id = i;
@@ -78,7 +80,7 @@ final class RingIssueConsumer {
 
     private void read(int id) {
         var properties = new Properties();
-        properties.put(ConsumerConfig.MAX_POLL_RECORDS_CONFIG, dispatcher.pollSize);
+        properties.put(ConsumerConfig.MAX_POLL_RECORDS_CONFIG, pollSize);
         while (running && !Thread.currentThread().isInterrupted()) {
             try (var consumer = factory.createConsumer(KafkaMessages.ISSUE_GROUP, "issue-ring-", String.valueOf(id), properties)) {
                 var session = new Session(consumer);
@@ -108,8 +110,8 @@ final class RingIssueConsumer {
 
         Pause pauseReason() {
             if (!assignment.accepting()) return Pause.INVALID;
-            if (window.remaining() < dispatcher.pollSize) return Pause.TRACKING;
-            if (window.availableWork() < dispatcher.pollSize) return Pause.WORK;
+            if (window.remaining() < pollSize) return Pause.TRACKING;
+            if (window.availableWork() < pollSize) return Pause.WORK;
             return null;
         }
 
