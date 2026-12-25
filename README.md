@@ -37,17 +37,16 @@ curl -s http://localhost:8080/api/coupons/available
 
 API와 워커는 같은 Java 17 코드를 서로 다른 Spring 프로필로 실행한다. 기본 로컬 포트는 API 8080, MySQL 3306, Redis 6379, Kafka 9092다. 환경 변수 `API_PORT`, `MYSQL_PORT`, `REDIS_PORT`, `KAFKA_PORT`로 바꿀 수 있다. MySQL의 시각은 UTC다. `docker compose down` 후 다시 시작하면 같은 프로젝트의 데이터를 이어 쓴다.
 
-### 이전 Redis 배정 버전에서 전환할 때
+### 기존 볼륨에서 업그레이드할 때
 
-1. 기존 API의 신규 접수를 중단하고 기존 워커로 이미 약속한 배정을 끝까지 처리한다. Redis의 `XLEN coupon:allocations`가 0, 기존 `coupon-issuance` 그룹의 `coupon.issue` 지연이 0인지 확인한다. `coupon.issue.dlt`도 복구 그룹이 모두 읽고 `recovery_job`의 기존 발급 작업이 모두 완료되어야 한다. 기존 동기 배정과 신규 신청이 같은 잔여 수량을 쓰므로 이 순서가 중요하다.
-2. 기존 MySQL 볼륨에는 아래 SQL을 한 번 적용한다. 빈 볼륨에는 Compose가 자동 적용한다.
-3. Kafka를 재시작해 시작 스크립트가 `coupon.issue.requests` 토픽을 생성하도록 한 뒤 새 API와 워커를 기동한다. 기존 보유 쿠폰과 사용 이력은 계속 조회할 수 있다.
+빈 볼륨에는 Compose가 스키마를 모두 적용한다. 기존 볼륨에는 아직 적용하지 않은 SQL을 번호 순서로 한 번씩 적용한다.
 
 ```sh
-docker compose exec -T mysql sh -c 'MYSQL_PWD="$MYSQL_PASSWORD" exec mysql -u "$MYSQL_USER" "$MYSQL_DATABASE"' < infra/mysql/002-issue-request.sql
-docker compose restart kafka
+docker compose exec -T mysql sh -c 'MYSQL_PWD="$MYSQL_PASSWORD" exec mysql -u "$MYSQL_USER" "$MYSQL_DATABASE"' < infra/mysql/003-issue-hold.sql
 docker compose up -d --build api worker
 ```
+
+Redis에서 자리를 먼저 배정하던 버전(`coupon:allocations` Stream과 `coupon.issue` 토픽)의 처리 코드는 제거했다. 그 버전의 볼륨에 처리하지 못한 배정이 있다면 커밋 `91e7d16`의 워커로 모두 처리한 뒤 전환한다.
 
 ## 요청 예시
 
@@ -60,7 +59,7 @@ curl -s -H 'X-User-Id: 7' http://localhost:8080/api/coupons/users/7
 ```
 
 - 신청의 **202**는 Kafka가 접수를 확인했다는 뜻이다. `Location`은 본인의 결과 조회 주소다. Kafka 확인에 실패하면 503이고, 같은 번호로 다시 보낼 수 있다.
-- 결과 조회는 확정되면 **200**과 `ISSUED`, `DUPLICATE`, `CLOSED`, `NOT_OPEN`, `NOT_FOUND` 중 하나를 반환한다. MySQL에 결과가 없으면 **202**와 `UNCONFIRMED`다. 여기에는 아직 처리되지 않은 번호와 제출된 적 없는 번호가 모두 해당한다.
+- 결과 조회는 확정되면 **200**과 `ISSUED`, `DUPLICATE`, `CLOSED`, `NOT_OPEN`, `NOT_FOUND`, `REJECTED` 중 하나를 반환한다. 반복 실패로 한 장을 보류한 신청은 **202**와 `HELD`다. MySQL에 결과가 없으면 **202**와 `UNCONFIRMED`다. 여기에는 아직 처리되지 않은 번호와 제출된 적 없는 번호가 모두 해당한다.
 - 마감이 캐시된 행사의 새 신청에는 **409**와 “마감된 행사입니다.”를 반환한다. 기존 접수 번호로 재시도하면 저장된 원래 결과를 준다. 화면은 처음 만든 번호에만 `?newOnly=true`를 사용해 마감 후 MySQL 조회도 생략한다. 전송 결과가 불확실한 재시도에는 이 옵션을 빼야 한다.
 - 같은 사용자가 새 번호로 다시 신청하면, 열린 행사에서는 `DUPLICATE`, 마감 후에는 `CLOSED`가 된다. 다른 사용자의 접수 번호로는 그 사용자의 결과를 조회할 수 없다.
 
@@ -83,15 +82,10 @@ curl -s -H 'X-User-Id: 7' http://localhost:8080/api/coupons/use-requests/U17
 ## 마지막 한 장과 장애 복구
 
 - 같은 행사의 신청은 파티션 하나에서 순서대로 처리한다. Kafka 기록 시각이 시작 시각 이상, 종료 시각 미만이면 기간 내 신청이다. 워커가 마감 뒤 재시작해도 접수 시각을 그대로 사용한다. 진행 중인 행사의 파티션 매핑과 수량은 고정한다. 추가 물량은 새 행사로 연다.
-- MySQL 작업이 실패하면 워커가 그 오프셋에서 재시도한다. DB가 복구되면 앞선 신청이 먼저 마지막 한 장을 받을 수 있다. 다른 행사는 미커밋 버퍼에 빈칸이 있으면 진행할 수 있다. 다음 poll에 필요한 공간이 모자라면 해당 파티션의 추가 수신을 멈춘다.
+- DB 전체 장애면 워커가 같은 신청을 계속 재시도하고 뒤 신청은 기다린다. 한 신청만 세 번 실패하면 **그 사람 몫의 한 장을 보류**하고 뒤 신청을 처리한다. 운영자는 원인을 고친 뒤 재처리하거나 거절한다. [보류와 격리](docs/ISSUE-HOLD.md)
 - 마지막 장을 발급한 DB 트랜잭션이 커밋된 뒤 Redis에 마감을 표시한다. 캐시가 늦거나 Redis가 중단되면 추가 신청이 Kafka에 들어갈 수 있다. MySQL에서 마감으로 확정하며 발급 수량은 증가하지 않는다. 마감 표시의 TTL은 24시간이다.
-- Redis는 기존 Stream 배정의 복구를 위해 Compose에서 AOF를 유지한다. 새 발급 경로에서는 같은 마감 키를 한 번만 쓰도록 했다. 1,000건 접수 시험의 행사별 AOF 기록 수와 재현 명령은 [Redis 쓰기 검증](docs/IMPLEMENTATION.md#마감-후-redis-쓰기가-901회-발생한-이유)에 있다.
-- 기존 쿠폰 사용 요청은 Kafka 최초 접수 시각으로 사용 기한을 판정한다. 할인·사용 이력은 MySQL에서 함께 확정한다. 사용 및 이전 버전 배정의 개별 실패는 3회 시도 후 DLT로 인계한다. 복구가 `MANUAL`로 끝났다면 원인 수정 후 아래 SQL로 재개한다.
-
-```sql
-UPDATE recovery_job SET state='WAITING', attempts=0, next_attempt=UTC_TIMESTAMP(3)
-WHERE id=123 AND state='MANUAL';
-```
+- Redis에는 다시 만들 수 있는 마감 표시와 화면용 수량만 있다. 같은 마감 키는 한 번만 쓴다. 1,000건 접수 시험의 행사별 AOF 기록 수와 재현 명령은 [Redis 쓰기 검증](docs/IMPLEMENTATION.md#마감-후-redis-쓰기가-901회-발생한-이유)에 있다.
+- 쿠폰 사용 요청은 Kafka 최초 접수 시각으로 사용 기한을 판정한다. 할인·사용 이력은 MySQL에서 함께 확정한다. 개별 실패는 3회 시도 후 `coupon.use.dlt`를 거쳐 같은 복구 목록에 들어가고, 운영자 API로 다시 처리할 수 있다.
 
 ## 검증
 
@@ -111,6 +105,6 @@ docker compose down
 
 기본 WORK 설정에서 `verify_batch.py`는 개별 요청 오류와 워커·MySQL·Kafka 강제 종료를 재현한다. 테스트용 MySQL 제약 조건과 트리거를 만들고 제거하므로 위의 격리된 프로젝트에서만 실행한다.
 
-개별 시나리오는 `python3 scripts/verify.py concurrency period issue-order`처럼 실행한다. 동시 신청 시험은 실제 Kafka 오프셋과 당첨자를 대조하고, 순서 복구 시험은 첫 신청의 DB 저장만 반복 실패시켜 뒤 신청이 마지막 장을 먼저 가져가는지 검사한다. 로컬 Compose의 Kafka는 단일 브로커다.
+개별 시나리오는 `python3 scripts/verify.py concurrency hold hold-load`처럼 실행한다. 동시 신청 시험은 실제 Kafka 오프셋과 당첨자를 대조하고, `hold` 시험은 첫 신청의 DB 저장만 반복 실패시키고 마지막 한 장이 그 사람에게 남는지 검사한다. 로컬 Compose의 Kafka는 단일 브로커다.
 
-[과제 원문](docs/ASSIGNMENT.md) · [초기 단계별 설계](docs/DESIGN.md) · [구현 상세](docs/IMPLEMENTATION.md) · [이전 버전 실험 기록](docs/DEVELOPMENT.md)
+[ERD와 상태 전이](docs/ISSUE-HOLD.md#테이블) · [과제 원문](docs/ASSIGNMENT.md) · [초기 단계별 설계](docs/DESIGN.md) · [구현 상세](docs/IMPLEMENTATION.md) · [이전 버전 실험 기록](docs/DEVELOPMENT.md)

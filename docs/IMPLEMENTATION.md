@@ -32,16 +32,15 @@
 | [모델](../src/main/java/coupon/model) · [저장소](../src/main/java/coupon/repository) | 쿠폰 할인 규칙, 요청과 조회 결과 타입, MySQL 조회·갱신·잠금 |
 | [인프라](../src/main/java/coupon/infra) · [워커](../src/main/java/coupon/worker) | Redis와 Kafka 연결 및 명령 실행, Kafka 수신과 정기 작업 진입점 |
 
-`IssueDecisionService`는 신규 발급 결과를, `CouponFulfillmentService`는 기존 배정 또는 사용 결과를 각각 Kafka 처리 위치와 같은 트랜잭션에서 기록한다. 사용 컨슈머는 결과 확정 전에 최초 요청과 접수 시각을 먼저 커밋한다. `CouponRecoveryService`는 실패 원문 보존과 인계 위치 기록을 함께 커밋하고, 재처리할 때는 확정 결과와 복구 작업의 완료 상태를 함께 커밋한다. [확정 트랜잭션](../src/main/java/coupon/service/CouponFulfillmentService.java) · [복구 트랜잭션](../src/main/java/coupon/service/CouponRecoveryService.java)
+`IssueDecisionService`는 신규 발급 결과를, `CouponFulfillmentService`는 사용 결과를 각각 Kafka 처리 위치와 같은 트랜잭션에서 기록한다. 사용 컨슈머는 결과 확정 전에 최초 요청과 접수 시각을 먼저 커밋한다. `CouponRecoveryService`는 실패 원문 보존과 인계 위치 기록을 함께 커밋하고, 재처리할 때는 확정 결과와 복구 작업의 완료 상태를 함께 커밋한다. [확정 트랜잭션](../src/main/java/coupon/service/CouponFulfillmentService.java) · [복구 트랜잭션](../src/main/java/coupon/service/CouponRecoveryService.java)
 
 ## 장애를 조사할 때 따라갈 기록
 
 | 마지막으로 확인한 기록 | 다음 담당과 동작 |
 | --- | --- |
-| 이전 버전 Redis에 배정 번호와 Stream 항목이 있다 | 전달 워커가 Kafka 전송을 확인한다. Kafka에 이미 도착했을 가능성이 있어도 같은 배정 번호로 재전송한다. |
 | Kafka에는 원본이 있고 MySQL에 아직 결과가 없다 | 컨슈머가 읽어 DB에 저장한다. DB 전체가 중단됐다면 원본 위치를 유지하고 복구를 기다린다. |
-| 신규 발급 신청 하나의 DB 기록이 반복 실패한다 | 실패한 신청을 같은 행사 대기열의 맨 앞에 두고 2초 후 재시도한다. 같은 파티션의 다른 행사는 미커밋 한도 안에서 처리할 수 있다. Kafka 재시작 위치는 실패한 신청 앞까지 진행한다. |
-| 쿠폰 사용 또는 이전 버전 배정 한 건이 반복해서 실패한다 | 최초 포함 3회 후 실패 전용 토픽(DLT)에 보낸다. 복구 워커가 원문을 MySQL에 보존하고 1분·5분·15분 후 다시 처리한다. 이후 MANUAL이 되면 원인 수정 후 같은 작업을 재개한다. |
+| 신규 발급 신청 하나의 DB 기록이 반복 실패한다 | 3회 실패하면 그 사람 몫의 한 장을 보류하고 실패 원문을 MySQL에 저장한 뒤 다음 신청을 처리한다. 1분·5분·15분 뒤 자동으로 재처리하고, 그 뒤에는 운영자가 재처리하거나 거절한다. [보류와 격리](ISSUE-HOLD.md) |
+| 쿠폰 사용 한 건이 반복해서 실패한다 | 최초 포함 3회 후 실패 전용 토픽(DLT)에 보낸다. 복구 워커가 원문을 MySQL에 보존하고 1분·5분·15분 후 다시 처리한다. 이후 MANUAL이 되면 원인 수정 후 운영자 API로 재개한다. |
 | MySQL에 결과 또는 원본을 가진 복구 작업이 있다 | 워커가 해당 Kafka 위치의 인계를 기록한다. 같은 파티션의 앞선 위치도 모두 인계됐고 담당 컨슈머가 통과했으면 그 구간을 정리한다. 구간의 끝은 MySQL에도 보존해 브로커 재시작 뒤 오래된 기록이 다시 보여도 정리를 이어간다. |
 
 [컨슈머 재시도](../src/main/java/coupon/service/CouponProcessingService.java) · [복구 작업](../src/main/java/coupon/service/CouponRecoveryService.java) · [Kafka 정리](../src/main/java/coupon/service/KafkaLogCleanupService.java) · [실제 장애 시험 결과](DEVELOPMENT.md#결과)

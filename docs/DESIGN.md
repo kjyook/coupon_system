@@ -1,5 +1,7 @@
 # 선착순 쿠폰 발급 시스템 설계 기록
 
+2026년 12월 25일의 [D021 자리 보류와 격리](ISSUE-HOLD.md)에서 반복 실패한 신청이 뒤 신청을 막지 않도록 바꾸고, Redis Stream 배정 경로(D002~D005)의 남은 코드를 제거했다.
+
 2026년 12월 15일의 [D020 순차 배치와 중단 후 복구](ISSUE-BATCH.md)에서 D019의 미완료 32건과 추적 4,096건을 유지하고, 기본 poll 상한을 16으로 바꿨다. 같은 행사에서 최대 32건을 한 트랜잭션으로 확정한다.
 
 11월의 D001~D013에는 Redis에서 먼저 배정하던 설계가 남아 있다. 현재 신규 발급의 접수 순서와 응답은 D014, MySQL에서 마지막 한 장을 확정하는 방법은 D015에 기록했다. [현재 발급 경로](#d014-신청-접수와-당첨-확정) · [행사 행을 먼저 잠그는 이유](#d015-마지막-한-장의-행사-행-잠금) · [과제 원문](ASSIGNMENT.md) · [구현 계약](IMPLEMENTATION.md) · [검증 결과](DEVELOPMENT.md#결과)
@@ -522,7 +524,7 @@ MySQL 장기 장애 등으로 인계되지 않은 요청만 계속 쌓이면 정
 
 ### 변경 이유와 비용
 
-현재 100장 행사에 1만 명이 신청하면 Redis 당첨자 해시에는 최대 100명의 사용자 ID와 배정 번호가 남는다. 품절·중복으로 거절한 요청은 여기에 추가되지 않는다. 전달 대기 Stream 항목은 Kafka 전송 확인 뒤 제거하지만 당첨자 해시에는 현재 행사 종료 후 정리하는 경로가 없다. 메모리는 누적 당첨자 수와 전달 적체의 영향을 받는다. 메모리만 해결하려면 행사 종료·DB 인계·재조회에 필요한 기간을 확인한 후 명단을 정리하는 안도 비교할 수 있다. [당시 배정 Lua](https://github.com/kjyook/coupon_system/blob/5acd9f657ed5d8d72b63e09e22d218c0d0aecfbc/src/main/resources/redis/reserve.lua) · [전달 완료 처리](../src/main/java/coupon/infra/RedisAllocationStream.java#L60)
+현재 100장 행사에 1만 명이 신청하면 Redis 당첨자 해시에는 최대 100명의 사용자 ID와 배정 번호가 남는다. 품절·중복으로 거절한 요청은 여기에 추가되지 않는다. 전달 대기 Stream 항목은 Kafka 전송 확인 뒤 제거하지만 당첨자 해시에는 현재 행사 종료 후 정리하는 경로가 없다. 메모리는 누적 당첨자 수와 전달 적체의 영향을 받는다. 메모리만 해결하려면 행사 종료·DB 인계·재조회에 필요한 기간을 확인한 후 명단을 정리하는 안도 비교할 수 있다. [당시 배정 Lua](https://github.com/kjyook/coupon_system/blob/5acd9f657ed5d8d72b63e09e22d218c0d0aecfbc/src/main/resources/redis/reserve.lua) · [전달 완료 처리](https://github.com/kjyook/coupon_system/blob/91e7d16/src/main/java/coupon/infra/RedisAllocationStream.java#L60)
 
 새 구조는 Redis의 사용자별 상태를 없애고 조건을 DB에서 판정한다. 예시 행사에서 1만 건을 모두 접수하면 Kafka에 1만 건이 쌓이고, 품절·중복·자격 미달까지 워커가 결과를 내야 한다. 행사 하나의 순서를 엄격히 지키면 그 행사의 앞선 판정이 늦어질수록 뒤 신청자의 결과도 늦어진다. 여러 행사가 파티션 하나를 공유할 수도 있다. [Kafka 파티션 순서](https://kafka.apache.org/41/getting-started/introduction/#main-concepts-and-terminology)
 
