@@ -1,15 +1,11 @@
 package coupon.repository;
 
 import coupon.model.CouponViews.WalletCoupon;
-import coupon.model.Events;
 import org.springframework.dao.DataAccessException;
-import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.jdbc.support.GeneratedKeyHolder;
 import org.springframework.stereotype.Repository;
 
 import java.sql.SQLException;
-import java.sql.Statement;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -78,40 +74,6 @@ public class IssuedCouponRepository {
                 rs.getString("allocation_id"), rs.getObject("issued_at", LocalDateTime.class),
                 rs.getObject("expired_at", LocalDateTime.class), rs.getObject("used_at", LocalDateTime.class),
                 rs.getString("status")), userId);
-    }
-
-    public long insert(Events.Allocation allocation, int validDays) {
-        var generated = new GeneratedKeyHolder();
-        db.update(connection -> {
-            var statement = connection.prepareStatement("""
-                    INSERT INTO issued_coupon(coupon_id,user_id,allocation_id,status,issued_at,expired_at)
-                    VALUES(?,?,?,'ISSUED',UTC_TIMESTAMP(3),TIMESTAMPADD(DAY,?,UTC_TIMESTAMP(3)))
-                    """, Statement.RETURN_GENERATED_KEYS);
-            statement.setLong(1, allocation.couponId());
-            statement.setLong(2, allocation.userId());
-            statement.setString(3, allocation.allocationId());
-            statement.setInt(4, validDays);
-            return statement;
-        }, generated);
-        return java.util.Objects.requireNonNull(generated.getKey()).longValue();
-    }
-
-    public record IssueInsert(long issuedCouponId, boolean alreadyIssued) {}
-
-    public IssueInsert insertOrFindDuplicate(Events.Allocation allocation, int validDays) {
-        try {
-            return new IssueInsert(insert(allocation, validDays), false);
-        } catch (DuplicateKeyException conflict) {
-            // A collision on the generated allocation ID must not be reported as a user duplicate.
-            var original = db.queryForList("""
-                    SELECT owned.id FROM issued_coupon owned
-                    LEFT JOIN issued_coupon collision ON collision.allocation_id=?
-                    WHERE owned.coupon_id=? AND owned.user_id=? AND collision.id IS NULL
-                    FOR SHARE
-                    """, Long.class, allocation.allocationId(), allocation.couponId(), allocation.userId());
-            if (original.isEmpty()) throw conflict;
-            return new IssueInsert(original.get(0), true);
-        }
     }
 
     public Optional<OwnedCoupon> lockForUse(long issuedCouponId) {

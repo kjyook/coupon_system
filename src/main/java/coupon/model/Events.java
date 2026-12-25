@@ -6,14 +6,10 @@ import java.time.ZoneOffset;
 
 public final class Events {
     public static final String ISSUE_REQUEST = "coupon.issue.requests";
-    public static final String ISSUE = "coupon.issue";
     public static final String USE = "coupon.use";
-    public static final String ISSUE_DLT = ISSUE + ".dlt";
     public static final String USE_DLT = USE + ".dlt";
 
     public record Issue(long couponId, long userId, String requestId) {}
-
-    public record Allocation(long couponId, long userId, String allocationId, long allocatedAt) {}
 
     public record Use(long userId, long issuedCouponId, String requestId, long orderId, long orderAmount) {
         public String key() {

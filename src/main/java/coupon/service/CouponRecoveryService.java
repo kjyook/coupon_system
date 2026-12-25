@@ -1,5 +1,6 @@
 package coupon.service;
 
+import coupon.infra.KafkaMessages;
 import coupon.model.Events;
 import coupon.repository.ProcessedRecordRepository;
 import coupon.repository.RecoveryJobRepository;
@@ -16,15 +17,20 @@ public class CouponRecoveryService {
     private final RecoveryJobRepository jobs;
     private final ProcessedRecordRepository records;
     private final CouponFulfillmentService fulfillment;
+    private final IssueDecisionService decisions;
+    private final KafkaMessages messages;
 
     public CouponRecoveryService(
-            RecoveryJobRepository jobs, ProcessedRecordRepository records, CouponFulfillmentService fulfillment) {
+            RecoveryJobRepository jobs, ProcessedRecordRepository records, CouponFulfillmentService fulfillment,
+            IssueDecisionService decisions, KafkaMessages messages) {
         this.jobs = jobs;
         this.records = records;
         this.fulfillment = fulfillment;
+        this.decisions = decisions;
+        this.messages = messages;
     }
 
-    static String reason(Throwable failure) {
+    public static String reason(Throwable failure) {
         String reason = failure.getClass().getSimpleName() + " " + Objects.toString(failure.getMessage(), "");
         return reason.substring(0, Math.min(reason.length(), 650));
     }
@@ -41,14 +47,20 @@ public class CouponRecoveryService {
         var pending = jobs.lockDue(due);
         if (pending.isEmpty()) return;
         var record = pending.get();
-        if (Events.USE.equals(record.topic())) fulfillment.registerUse(record);
-        fulfillment.finish(record);
+        if (Events.ISSUE_REQUEST.equals(record.topic())) {
+            decisions.issueHeld(messages.read(record.value(), Events.Issue.class));
+        } else {
+            fulfillment.registerUse(record);
+            fulfillment.finish(record);
+        }
         jobs.markDone(due.id());
     }
 
     void delay(DueJob due, RuntimeException failure) {
         int attempt = due.attempts() + 1;
         int minutes = attempt == 1 ? 5 : 15;
-        jobs.reschedule(due, attempt, attempt >= 3 ? "MANUAL" : "WAITING", reason(failure), minutes);
+        // An operator is waiting for the answer to a requested retry. Return it to them at once.
+        String next = due.requested() || attempt >= 3 ? "MANUAL" : "WAITING";
+        jobs.reschedule(due, attempt, next, reason(failure), minutes);
     }
 }

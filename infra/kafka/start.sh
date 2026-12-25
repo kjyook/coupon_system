@@ -8,7 +8,7 @@ until "$cli" --bootstrap-server localhost:29092 --list >/dev/null 2>&1; do
   kill -0 "$broker" || exit 1
   sleep 1
 done
-for topic in coupon.issue.requests coupon.issue coupon.use coupon.issue.dlt coupon.use.dlt; do
+for topic in coupon.issue.requests coupon.use coupon.use.dlt; do
   "$cli" --bootstrap-server localhost:29092 --create --if-not-exists --topic "$topic" \
     --partitions 2 --replication-factor 1 --config cleanup.policy=delete \
     --config retention.ms=-1 --config retention.bytes=-1 --config message.timestamp.type=LogAppendTime

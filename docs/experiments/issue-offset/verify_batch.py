@@ -54,30 +54,26 @@ def mixed():
 
 
 def split():
-    partition, (a, b, _) = choose_campaigns()
+    _, (a, b, _) = choose_campaigns()
     tag = uuid4().hex
-    constraint = f"hold_user_20_{a}"
-    verify.sql(f"""ALTER TABLE issued_coupon ADD CONSTRAINT {constraint}
-        CHECK (coupon_id <> {a} OR user_id <> 120)""")
-    try:
+    with verify.broken_applicants(a, 120):
         with lock(a) as blocker:
             issue_many(a, [101], tag)
             wait_for_db_lock(blocker)
             issue_many(a, range(102, 133), tag)
-        verify.until(lambda: len(issued(a, tag)) == 19, 75)
-        assert [r[0] for r in issued(a, tag)] == list(range(101, 120))
         issue_many(b, [201], tag)
         verify.until(lambda: len(issued(b, tag)) == 1, 20)
-        marker = f"Issue blocked: coupon {a} partition {partition} offset"
-        verify.until(lambda: marker in verify.compose("logs", "--tail=1500", "worker"), 30)
-        assert verify.sql(f"SELECT COUNT(*) FROM issue_request WHERE coupon_id={a} AND request_id LIKE '{tag}-%'") == "19"
+        job = verify.held(a, 120, f"{tag}-120")
+        verify.until(lambda: len(issued(a, tag)) == 31, 30)
         before = issued(a, tag)
-    finally:
-        verify.sql(f"ALTER TABLE issued_coupon DROP CHECK {constraint}")
+        assert [r[0] for r in before] == [u for u in range(101, 133) if u != 120]
+        assert verify.seats(a)[1:] == [1, 0]
+    assert verify.admin(f"/{job}/retry", {"reason": "제약 제거"})[0] == 202
     verify.until(lambda: len(issued(a, tag)) == 32)
     after = issued(a, tag)
-    assert after[:19] == before and [r[0] for r in after] == list(range(101, 133))
-    print("PASS A20: first 19 committed, A21..32 held, B passed, after repair A1..32 in order", flush=True)
+    assert [r[0] for r in after] == list(range(101, 133)) and set(before) < set(after)
+    assert verify.seats(a)[1:] == [0, 0]
+    print("PASS A20: one seat held, A21..32 and B issued without waiting, A20 issued after repair", flush=True)
 
 
 def broker_crash():

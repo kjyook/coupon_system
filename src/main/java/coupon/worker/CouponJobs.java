@@ -17,11 +17,6 @@ class CouponJobs {
         this.cleanup = cleanup;
     }
 
-    @Scheduled(fixedDelay = 1000)
-    void forwardAllocations() {
-        processing.forwardAllocations();
-    }
-
     @Scheduled(fixedDelay = 3000)
     void recoverDueJobs() {
         processing.recoverDueJobs();

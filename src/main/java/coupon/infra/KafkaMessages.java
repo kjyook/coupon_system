@@ -32,10 +32,6 @@ public class KafkaMessages {
         send(Events.ISSUE_REQUEST, Long.toString(request.couponId()), request);
     }
 
-    public void publishAllocation(Events.Allocation allocation) {
-        send(Events.ISSUE, allocation.allocationId(), allocation);
-    }
-
     public void publishUse(Events.Use use) {
         send(Events.USE, use.key(), use);
     }
@@ -52,12 +48,20 @@ public class KafkaMessages {
 
     private void send(String topic, String key, Object value) {
         try {
-            producer.send(topic, key, json.writeValueAsString(value)).get(10, TimeUnit.SECONDS);
+            producer.send(topic, key, write(value)).get(10, TimeUnit.SECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("메시지 전송 확인 중 중단", e);
-        } catch (ExecutionException | TimeoutException | JsonProcessingException e) {
+        } catch (ExecutionException | TimeoutException e) {
             throw new IllegalStateException("Kafka 기록 확인 실패", e);
+        }
+    }
+
+    public String write(Object value) {
+        try {
+            return json.writeValueAsString(value);
+        } catch (JsonProcessingException e) {
+            throw new IllegalStateException("메시지 변환 실패", e);
         }
     }
 

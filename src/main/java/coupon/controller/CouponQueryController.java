@@ -56,7 +56,8 @@ class CouponQueryController {
         requirePositive(userId);
         if (!Events.validRequestId(requestId)) throw new ApiException(400, "올바른 접수 번호가 필요합니다.");
         return queries.receipt(new Events.Issue(couponId, userId, requestId))
-                .map(result -> ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                .map(result -> (result.undecided() ? ResponseEntity.accepted().header("Retry-After", "5")
+                        : ResponseEntity.ok()).cacheControl(CacheControl.noStore())
                         .body(ApiResponse.ok(result)))
                 .orElseGet(() -> ResponseEntity.accepted().header("Retry-After", "1")
                         .cacheControl(CacheControl.noStore())

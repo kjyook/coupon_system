@@ -2,7 +2,6 @@ package coupon.service;
 
 import coupon.infra.KafkaMessages;
 import coupon.model.Events;
-import coupon.repository.CampaignRepository;
 import coupon.repository.CouponRepository;
 import coupon.repository.CouponUsageRepository;
 import coupon.repository.IssuedCouponRepository;
@@ -17,7 +16,6 @@ import org.springframework.transaction.annotation.Transactional;
 @Service
 @Profile("worker")
 public class CouponFulfillmentService {
-    private final CampaignRepository campaigns;
     private final CouponRepository coupons;
     private final IssuedCouponRepository issuedCoupons;
     private final UseRequestRepository requests;
@@ -26,10 +24,9 @@ public class CouponFulfillmentService {
     private final KafkaMessages messages;
 
     public CouponFulfillmentService(
-            CampaignRepository campaigns, CouponRepository coupons, IssuedCouponRepository issuedCoupons,
+            CouponRepository coupons, IssuedCouponRepository issuedCoupons,
             UseRequestRepository requests, CouponUsageRepository usage, ProcessedRecordRepository records,
             KafkaMessages messages) {
-        this.campaigns = campaigns;
         this.coupons = coupons;
         this.issuedCoupons = issuedCoupons;
         this.requests = requests;
@@ -54,28 +51,9 @@ public class CouponFulfillmentService {
 
     @Transactional
     public void finish(Events.Message message) {
-        switch (message.topic()) {
-            case Events.ISSUE -> issue(messages.read(message.value(), Events.Allocation.class));
-            case Events.USE -> redeem(messages.read(message.value(), Events.Use.class));
-            default -> throw new IllegalArgumentException("알 수 없는 원본 토픽");
-        }
+        if (!Events.USE.equals(message.topic())) throw new IllegalArgumentException("알 수 없는 원본 토픽");
+        redeem(messages.read(message.value(), Events.Use.class));
         records.markStored(message);
-    }
-
-    private void issue(Events.Allocation allocation) {
-        int validDays = campaigns.lockAndReadValidDays(allocation.couponId());
-        var previous = issuedCoupons.findAllocation(allocation.couponId(), allocation.userId());
-        if (previous.isPresent()) {
-            if (!previous.get().allocationId().equals(allocation.allocationId())) {
-                throw new IllegalStateException("배정 번호 불일치");
-            }
-            return;
-        }
-
-        issuedCoupons.insert(allocation, validDays);
-        if (!campaigns.incrementIssuedQuantity(allocation.couponId())) {
-            throw new IllegalStateException("발급 한도 불일치");
-        }
     }
 
     private void redeem(Events.Use use) {

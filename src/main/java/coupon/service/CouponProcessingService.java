@@ -1,7 +1,6 @@
 package coupon.service;
 
 import coupon.infra.KafkaMessages;
-import coupon.infra.RedisAllocationStream;
 import coupon.model.Events;
 import coupon.repository.DatabaseAvailability;
 import coupon.repository.RecoveryJobRepository;
@@ -12,29 +11,19 @@ import org.springframework.stereotype.Service;
 @Profile("worker")
 public class CouponProcessingService {
     private final KafkaMessages messages;
-    private final RedisAllocationStream allocations;
     private final CouponFulfillmentService fulfillment;
     private final CouponRecoveryService recovery;
     private final RecoveryJobRepository recoveryJobs;
     private final DatabaseAvailability database;
 
     public CouponProcessingService(
-            KafkaMessages messages, RedisAllocationStream allocations, CouponFulfillmentService fulfillment,
+            KafkaMessages messages, CouponFulfillmentService fulfillment,
             CouponRecoveryService recovery, RecoveryJobRepository recoveryJobs, DatabaseAvailability database) {
         this.messages = messages;
-        this.allocations = allocations;
         this.fulfillment = fulfillment;
         this.recovery = recovery;
         this.recoveryJobs = recoveryJobs;
         this.database = database;
-    }
-
-    public void forwardAllocations() {
-        allocations.forward(messages::publishAllocation);
-    }
-
-    public void processIssue(Events.Message message) throws InterruptedException {
-        finish(message);
     }
 
     public void processUse(Events.Message message) throws InterruptedException {

@@ -27,7 +27,7 @@ class IssueBatchTest {
         var other = new CountDownLatch(1);
         var done = new CountDownLatch(33);
         var batches = new CopyOnWriteArrayList<List<Long>>();
-        var service = new IssueDecisionService(null, null, null, null, null) {
+        var service = new IssueDecisionService(null, null, null, null, null, null) {
             @Override public CampaignCache.Reason decide(List<Entry> batch) {
                 if (batch.get(0).request().couponId() == 2) return null;
                 batches.add(batch.stream().map(row -> row.source().offset()).toList());
@@ -63,7 +63,7 @@ class IssueBatchTest {
     }
 
     @Test void rejectMixedOrReorderedBatchesBeforeAccessingTheDatabase() {
-        var service = new IssueDecisionService(null, null, null, null, null);
+        var service = new IssueDecisionService(null, null, null, null, null, null);
         var first = entry(1, 10);
         assertThrows(IllegalArgumentException.class, () -> service.decide(List.of()));
         assertThrows(IllegalArgumentException.class, () -> service.decide(List.of(first, entry(2, 11))));

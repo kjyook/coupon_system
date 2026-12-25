@@ -48,6 +48,22 @@ public class IssueRequestRepository {
         return seen;
     }
 
+    public Set<Long> heldUsers(long couponId, Set<Long> users) {
+        var args = new ArrayList<Object>();
+        args.add(couponId);
+        args.addAll(users);
+        return new HashSet<>(db.queryForList("SELECT user_id FROM issue_request WHERE coupon_id=? AND user_id IN ("
+                + String.join(",", Collections.nCopies(users.size(), "?")) + ") AND state='HELD'",
+                Long.class, args.toArray()));
+    }
+
+    public boolean settleHeld(Events.Issue request, String state, Long ownedId) {
+        return db.update("""
+                UPDATE issue_request SET state=?, issued_coupon_id=?
+                WHERE coupon_id=? AND user_id=? AND request_id=? AND state='HELD'
+                """, state, ownedId, request.couponId(), request.userId(), request.requestId()) == 1;
+    }
+
     public record Decision(Events.Issue request, Events.Message source, String state, Long ownedId) {}
 
     public void recordAll(List<Decision> decisions) {
