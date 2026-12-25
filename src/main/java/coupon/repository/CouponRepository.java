@@ -14,7 +14,7 @@ import java.util.Optional;
 public interface CouponRepository extends JpaRepository<Coupon, Long> {
     @Query("""
             select c from Coupon c where c.status='ACTIVE' and c.startDate<=:now
-            and c.endDate>:now and c.issuedQuantity<c.totalQuantity order by c.id
+            and c.endDate>:now and c.issuedQuantity+c.heldQuantity+c.forfeitedQuantity<c.totalQuantity order by c.id
             """)
     List<Coupon> findAvailableAt(@Param("now") LocalDateTime now);
 

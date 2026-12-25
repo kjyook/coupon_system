@@ -13,6 +13,10 @@ public final class CouponViews {
         public static IssueResult pending(String requestId) {
             return new IssueResult(requestId, "PROCESSING", null, null);
         }
+
+        public boolean undecided() {
+            return "PROCESSING".equals(status) || "HELD".equals(status);
+        }
     }
 
     public record UseResult(

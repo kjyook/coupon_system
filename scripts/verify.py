@@ -10,8 +10,11 @@ import os
 import re
 import resource
 import subprocess
+import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -471,57 +474,228 @@ def expiry_and_lock():
     )
 
 
-def dead_letter():
+def admin(path="", body=None, operator="ops-1", method="POST"):
+    conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=25)
+    try:
+        headers = {"Content-Type": "application/json"}
+        if operator is not None:
+            headers["X-Operator-Id"] = operator
+        conn.request(method, "/admin/coupons/failed" + path, None if body is None else json.dumps(body), headers)
+        res = conn.getresponse()
+        return res.status, json.loads(res.read())
+    finally:
+        conn.close()
+
+
+@contextmanager
+def broken_applicants(event, *users):
+    """Storing a coupon for these users fails while the rest of the database stays healthy."""
+    name = f"test_broken_{event}"
+    sql(f"""ALTER TABLE issued_coupon ADD CONSTRAINT {name}
+        CHECK (coupon_id <> {event} OR user_id NOT IN ({','.join(map(str, users))}))""")
+    try:
+        yield
+    finally:
+        sql(f"ALTER TABLE issued_coupon DROP CHECK {name}")
+
+
+def seats(event):
+    return [int(n) for n in sql(f"""SELECT issued_quantity,held_quantity,forfeited_quantity
+        FROM coupon WHERE id={event}""").split()]
+
+
+def held(event, user, key):
+    until(lambda: receipt(event, user, key)[1]["data"]["status"] == "HELD")
+    assert receipt(event, user, key)[0] == 202
+    return int(sql(f"""SELECT j.id FROM recovery_job j JOIN issue_request r ON j.topic='coupon.issue.requests'
+        AND j.partition_id=r.source_partition AND j.record_offset=r.source_offset AND j.holds_seat
+        WHERE r.coupon_id={event} AND r.user_id={user} AND r.request_id='{key}'"""))
+
+
+def job_state(job):
+    return sql(f"SELECT state FROM recovery_job WHERE id={job}")
+
+
+def audits(job):
+    return int(sql(f"SELECT COUNT(*) FROM admin_audit_log WHERE recovery_job_id={job}"))
+
+
+def click_together(job, actions):
+    """Every operator is ready before the first request leaves."""
+    ready = threading.Barrier(len(actions))
+
+    def click(numbered):
+        number, action = numbered
+        ready.wait()
+        return admin(f"/{job}/{action}", {"reason": "동시 처리 시험"}, f"ops-{number}")[0]
+
+    with ThreadPoolExecutor(len(actions)) as pool:
+        return list(pool.map(click, enumerate(actions)))
+
+
+def hold_last_seat():
     event = campaign(1)
-    # A campaign-specific invariant error while the database is otherwise healthy.
-    sql(f"UPDATE coupon SET issued_quantity=1 WHERE id={event}")
-    user = 7200
-    allocation = str(uuid.uuid4())
-    payload = {"couponId": event, "userId": user, "allocationId": allocation, "allocatedAt": int(time.time()*1000)}
+    with broken_applicants(event, 90001):
+        assert issue(event, 90001, "first")[0] == 202
+        assert issue(event, 90002, "second")[0] == 202
+        job = held(event, 90001, "first")
+        assert finished(event, 90002, "second")["status"] == "CLOSED"
+        assert seats(event) == [0, 1, 0] and not db_winners(event)
+        assert api(f"{event}/stock")[1]["data"]["remaining"] == 0
+        # Closing the campaign must not hide the pending result from its owner.
+        until(lambda: issue(event, 90003)[0] == 409)
+        again = issue(event, 90001, "first")
+        assert again[0] == 202 and again[1]["data"]["status"] == "HELD"
+        listed = [row for row in admin(f"?afterId={job - 1}&limit=1", method="GET")[1]["data"]]
+        assert listed[0]["id"] == job and listed[0]["holdsSeat"] and listed[0]["state"] == "WAITING", listed
+        compose("kill", "-s", "SIGKILL", "worker")
+        compose("start", "worker")
+        # The cause is still there, so the requested attempt fails and comes back to the operator.
+        assert admin(f"/{job}/retry", {"reason": "원인 수정 전 확인"})[0] == 202
+        until(lambda: job_state(job) == "MANUAL")
+        assert seats(event) == [0, 1, 0] and audits(job) == 1
+        compose("stop", "worker")
+    try:
+        answers = click_together(job, ["retry"] * 10)
+        assert sorted(answers) == [202] + [409] * 9, answers
+        assert job_state(job) == "READY" and audits(job) == 2
+    finally:
+        compose("start", "worker")
+    assert finished(event, 90001, "first")["status"] == "ISSUED"
+    assert seats(event) == [1, 0, 0]
+    winners = db_winners(event)
+    assert {user for user, _ in winners} == {90001}
+    check_final(event, winners, 0)
+    assert job_state(job) == "DONE"
+    assert admin(f"/{job}/retry", {"reason": "완료 후"})[0] == admin(f"/{job}/reject", {"reason": "완료 후"})[0] == 409
+    assert audits(job) == 2
+    print("PASS last seat held through worker SIGKILL, 10 simultaneous retries: 1 accepted, 9 conflicts, 1 audit row", flush=True)
+
+
+def hold_rejection():
+    event = campaign(3)
+    with broken_applicants(event, 1):
+        assert issue(event, 1, "first")[0] == 202
+        assert issue(event, 2, "first")[0] == 202
+        job = held(event, 1, "first")
+        assert finished(event, 2, "first")["status"] == "ISSUED"
+        # Another request ID must not take a second seat.
+        assert issue(event, 1, "another")[0] == 202
+        other = finished(event, 1, "another")
+        assert other["status"] == "DUPLICATE" and other["issuedCouponId"] is None
+        assert seats(event) == [1, 1, 0]
+        assert admin(f"/{job}/reject", {"reason": " "})[0] == 400
+        assert admin(f"/{job}/reject", {"reason": "사유"}, operator=None)[0] == 400
+        assert admin("/999999999/reject", {"reason": "사유"})[0] == 404
+        answers = click_together(job, ["reject"] * 10)
+        assert sorted(answers) == [200] + [409] * 9 and audits(job) == 1, answers
+    assert finished(event, 1, "first")["status"] == "REJECTED"
+    assert seats(event) == [1, 0, 0]
+    for user in (3, 4, 5):
+        assert issue(event, user, "later")[0] == 202
+    assert [finished(event, user, "later")["status"] for user in (3, 4, 5)] == ["ISSUED", "ISSUED", "CLOSED"]
+    check_final(event, db_winners(event), 0)
+
+    full = campaign(1)
+    with broken_applicants(full, 1):
+        assert issue(full, 1, "first")[0] == 202
+        assert issue(full, 2, "second")[0] == 202
+        job = held(full, 1, "first")
+        assert finished(full, 2, "second")["status"] == "CLOSED"
+    assert admin(f"/{job}/reject", {"reason": "부정 신청"})[0] == 200
+    assert seats(full) == [0, 0, 1] and not db_winners(full)
+    until(lambda: issue(full, 3)[0] == 409)
+    assert api(f"{full}/stock")[1]["data"]["remaining"] == 0
+    print("PASS rejection reopens a seat only while nobody was turned away, 10 simultaneous rejections: 1 accepted", flush=True)
+
+
+def hold_retry_or_reject():
+    for _ in range(5):
+        event = campaign(1)
+        with broken_applicants(event, 1):
+            assert issue(event, 1, "first")[0] == 202
+            job = held(event, 1, "first")
+            compose("stop", "worker")
+        try:
+            answers = click_together(job, ["retry", "reject"] * 5)
+            assert sorted(answers)[1:] == [409] * 9 and audits(job) == 1, answers
+        finally:
+            compose("start", "worker")
+        result = finished(event, 1, "first")["status"]
+        assert (result, seats(event)) in [("ISSUED", [1, 0, 0]), ("REJECTED", [0, 0, 1])], result
+        assert len(db_winners(event)) == seats(event)[0]
+    print("PASS simultaneous retry and rejection: exactly one decision in 5 rounds", flush=True)
+
+
+def hold_load():
+    event = campaign(100)
+    compose("stop", "worker")
+    try:
+        # These twenty are first in line by construction. Two of them cannot be stored.
+        for user in range(1, 21):
+            assert issue(event, user, f"early-{user}")[0] == 202
+        rows = asyncio.run(burst(event, range(21, 1001)))
+        assert all(row[1] == 202 for row in rows)
+        with broken_applicants(event, 5, 12):
+            compose("start", "worker")
+            wait_for_results(event, 1000)
+            assert seats(event) == [98, 2, 0]
+            jobs = [held(event, 5, "early-5"), held(event, 12, "early-12")]
+            assert api(f"{event}/stock")[1]["data"]["remaining"] == 0
+    finally:
+        compose("start", "worker")
+    for job in jobs:
+        assert admin(f"/{job}/retry", {"reason": "원인 수정"})[0] == 202
+    until(lambda: seats(event) == [100, 0, 0])
+    ordered = [row.split() for row in sql(f"""SELECT user_id,state FROM issue_request
+        WHERE coupon_id={event} ORDER BY source_offset""").splitlines()]
+    assert [state for _, state in ordered] == ["ISSUED"] * 100 + ["CLOSED"] * 900
+    winners = db_winners(event)
+    assert {user for user, _ in winners} == {int(user) for user, _ in ordered[:100]}
+    check_final(event, winners, 0)
+    print("PASS 1000 applicants with 2 failures: 98 issued + 2 held, then exactly the first 100 in Kafka order", flush=True)
+
+
+def hold_schedule():
+    event = campaign(1)
+    with broken_applicants(event, 1):
+        assert issue(event, 1, "first")[0] == 202
+        job = held(event, 1, "first")
+        for expected, delay in [(1, 300), (2, 900), (3, None)]:
+            # Advance the test fixture's scheduled date; production delays are unchanged.
+            sql(f"UPDATE recovery_job SET next_attempt=UTC_TIMESTAMP(3) WHERE id={job}")
+            until(lambda expected=expected: sql(f"SELECT attempts FROM recovery_job WHERE id={job}") == str(expected))
+            if delay:
+                seconds = int(sql(f"""SELECT TIMESTAMPDIFF(SECOND,UTC_TIMESTAMP(3),next_attempt)
+                    FROM recovery_job WHERE id={job}"""))
+                assert delay - 20 <= seconds <= delay, seconds
+        assert job_state(job) == "MANUAL"
+    assert admin(f"/{job}/retry", {"reason": "원인 수정"})[0] == 202
+    assert finished(event, 1, "first")["status"] == "ISSUED"
+    partition, offset = map(int, sql(f"SELECT partition_id,record_offset FROM recovery_job WHERE id={job}").split())
+    until(lambda: kafka_offsets("coupon.issue.requests", "earliest")[partition] > offset, 75)
+    print("PASS automatic retries at 1, 5 and 15 minutes, operator retry, log prefix cleanup", flush=True)
+
+
+def unreadable():
+    event = campaign(3)
+    assert issue(event, 1, "before")[0] == 202
+    assert finished(event, 1, "before")["status"] == "ISSUED"
     compose("exec", "-T", "kafka", "/opt/kafka/bin/kafka-console-producer.sh", "--bootstrap-server",
-            "localhost:29092", "--topic", "coupon.issue", "--property", "parse.key=true",
-            input_text=allocation + "\t" + json.dumps(payload) + "\n")
-    lookup = f"SELECT id FROM recovery_job WHERE event_key='{allocation}'"
-    job = int(until(lambda: sql(lookup), 60))
-    assert not db_winners(event)
-    for expected in [1, 2, 3]:
-        # Advance the test fixture's scheduled date; production delays are unchanged.
-        sql(f"UPDATE recovery_job SET next_attempt=UTC_TIMESTAMP(3) WHERE id={job}")
-        until(
-            lambda expected=expected: (
-                sql(f"SELECT attempts FROM recovery_job WHERE id={job}")
-                == str(expected)
-            )
-        )
-        if expected < 3:
-            seconds = int(
-                sql(
-                    f"SELECT TIMESTAMPDIFF(SECOND,UTC_TIMESTAMP(3),next_attempt) FROM recovery_job WHERE id={job}"
-                )
-            )
-            target = {1: 300, 2: 900}[expected]
-            assert target - 20 <= seconds <= target, seconds
-    assert sql(f"SELECT state FROM recovery_job WHERE id={job}") == "MANUAL"
-    sql(f"UPDATE coupon SET issued_quantity=0 WHERE id={event}")
-    sql(
-        f"UPDATE recovery_job SET state='WAITING',attempts=0,next_attempt=UTC_TIMESTAMP(3) WHERE id={job} AND state='MANUAL'"
-    )
-    until(lambda: sql(f"SELECT state FROM recovery_job WHERE id={job}") == "DONE")
-    check_final(event, {(user, allocation)}, 0)
-    position = sql(
-        f"SELECT partition_id,record_offset FROM recovery_job WHERE id={job}"
-    ).split()
-    until(
-        lambda: (
-            kafka_offsets("coupon.issue", "earliest")[int(position[0])]
-            > int(position[1])
-        ),
-        75,
-    )
-    print(
-        "PASS per-record DLT, recovery schedule, operator replay, log prefix cleanup",
-        flush=True,
-    )
+            "localhost:29092", "--topic", "coupon.issue.requests", "--property", "parse.key=true",
+            input_text=f"{event}\t{{broken\n")
+    assert issue(event, 2, "after")[0] == 202
+    assert finished(event, 2, "after")["status"] == "ISSUED"
+    job, state, seat, payload, partition, offset = until(lambda: sql(f"""SELECT id,state,holds_seat,payload,
+        partition_id,record_offset FROM recovery_job WHERE event_key='{event}' AND topic='coupon.issue.requests'""").split())
+    around = [int(n) for n in sql(f"""SELECT source_offset FROM issue_request WHERE coupon_id={event}
+        AND source_partition={partition} ORDER BY source_offset""").splitlines()]
+    assert around[0] < int(offset) < around[1], (around, offset)
+    assert (state, seat, payload) == ("MANUAL", "0", "{broken") and seats(event) == [2, 0, 0]
+    assert admin(f"/{job}/retry", {"reason": "재처리 불가"})[0] == 409
+    assert admin(f"/{job}/reject", {"reason": "확인 완료"})[0] == 200
+    assert seats(event) == [2, 0, 0] and job_state(job) == "REJECTED"
+    print("PASS unreadable record kept with its original text, later applicants on the same partition issued", flush=True)
 
 
 def usage_rollback():
@@ -597,26 +771,6 @@ def issue_boundary():
         WHERE c.id={event} AND ((r.state='ISSUED' AND r.accepted_at<c.end_date)
         OR (r.state='CLOSED' AND r.accepted_at>=c.end_date))""") == "2"
     print("PASS first Kafka append time on both sides of deadline with worker paused", flush=True)
-
-
-def issue_order_recovery():
-    event = campaign(1)
-    constraint = "test_retry_" + str(event)
-    sql(f"""ALTER TABLE issued_coupon ADD CONSTRAINT {constraint}
-        CHECK (coupon_id <> {event} OR user_id <> 90001)""")
-    try:
-        assert issue(event, 90001, "first")[0] == 202
-        assert issue(event, 90002, "second")[0] == 202
-        time.sleep(7)
-        assert not db_winners(event)
-        assert receipt(event, 90001, "first")[0] == 202
-        assert receipt(event, 90002, "second")[0] == 202
-    finally:
-        sql(f"ALTER TABLE issued_coupon DROP CHECK {constraint}")
-    assert finished(event, 90001, "first")["status"] == "ISSUED"
-    assert finished(event, 90002, "second")["status"] == "CLOSED"
-    assert sql(f"SELECT issued_quantity FROM coupon WHERE id={event}") == "1"
-    print("PASS first applicant retains last coupon across repeated transaction failures", flush=True)
 
 
 def cleanup_gap():
@@ -899,11 +1053,15 @@ def main():
         "mysql": database_outage,
         "ack": lost_ack,
         "expiry-lock": expiry_and_lock,
-        "dlt": dead_letter,
         "use-rollback": usage_rollback,
         "two-orders": two_orders,
         "period": issue_boundary,
-        "issue-order": issue_order_recovery,
+        "hold": hold_last_seat,
+        "hold-reject": hold_rejection,
+        "hold-race": hold_retry_or_reject,
+        "hold-load": hold_load,
+        "hold-schedule": hold_schedule,
+        "unreadable": unreadable,
         "cleanup-gap": cleanup_gap,
         "restart": restart_all,
         "use-load": use_load,

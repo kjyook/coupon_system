@@ -41,14 +41,14 @@ public class CouponQueryService {
 
     public List<AvailableCoupon> available() {
         return coupons.findAvailableAt(LocalDateTime.now(ZoneOffset.UTC)).stream()
-                .map(c -> new AvailableCoupon(c, c.totalQuantity - c.issuedQuantity)).toList();
+                .map(c -> new AvailableCoupon(c, c.totalQuantity - c.taken())).toList();
     }
 
     public int remaining(long couponId) {
         Integer cached = closures.displayStock(couponId);
         if (cached != null) return cached;
         var coupon = coupons.findById(couponId).orElseThrow(CouponNotFoundException::new);
-        int remaining = coupon.totalQuantity - coupon.issuedQuantity;
+        int remaining = coupon.totalQuantity - coupon.taken();
         closures.cacheDisplayStock(couponId, remaining);
         return remaining;
     }

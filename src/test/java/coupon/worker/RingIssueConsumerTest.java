@@ -55,7 +55,7 @@ class RingIssueConsumerTest {
         var attempts = new CopyOnWriteArrayList<Long>();
         var calls = new CopyOnWriteArrayList<Long>();
         var owners = new AtomicInteger();
-        var decisions = new IssueDecisionService(null, null, null, null, null) {
+        var decisions = new IssueDecisionService(null, null, null, null, null, null) {
             @Override public CampaignCache.Reason decide(List<IssueDecisionService.Entry> batch) {
                 var source = batch.get(0).source();
                 calls.add(source.offset());

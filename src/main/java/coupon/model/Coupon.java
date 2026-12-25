@@ -17,9 +17,16 @@ public class Coupon {
     public Integer maxDiscountAmount;
     public int totalQuantity;
     public int issuedQuantity;
+    public int heldQuantity;
+    public int forfeitedQuantity;
     public int validDays;
     public LocalDateTime startDate;
     public LocalDateTime endDate;
+
+    /** Seats that no new applicant can take. Once this reaches the total it never drops again. */
+    public int taken() {
+        return issuedQuantity + heldQuantity + forfeitedQuantity;
+    }
 
     public long discount(long amount) {
         long discounted =

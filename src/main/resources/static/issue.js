@@ -6,7 +6,8 @@ const outcomes = {
   DUPLICATE: "이미 발급받은 쿠폰입니다.",
   CLOSED: "마감된 행사입니다.",
   NOT_OPEN: "신청할 수 있는 기간이 아닙니다.",
-  NOT_FOUND: "행사를 찾을 수 없습니다."
+  NOT_FOUND: "행사를 찾을 수 없습니다.",
+  REJECTED: "확인 결과 발급하지 못했습니다."
 };
 let active = JSON.parse(sessionStorage.getItem(storageKey) || "null");
 let busy = false;
@@ -29,7 +30,8 @@ function lock(value) {
 
 function showResult(request, result) {
   save({ ...request, done: true, result });
-  show(outcomes[result.status], result.status === "ISSUED"
+  const waitingForEarlier = result.status === "DUPLICATE" && !result.issuedCouponId;
+  show(waitingForEarlier ? "먼저 낸 신청을 처리하고 있습니다." : outcomes[result.status], result.status === "ISSUED"
     ? "발급 번호 " + result.issuedCouponId + " · 접수 번호 " + request.id
     : "접수 번호 " + request.id);
   lock(false);
@@ -45,7 +47,11 @@ async function poll(request) {
       if (!response.ok) throw new Error();
       const result = (await response.json()).data;
       if (outcomes[result.status]) return showResult(request, result);
-      show("접수 완료 · 결과를 기다리는 중입니다.", "접수 번호 " + request.id);
+      if (result.status === "HELD") {
+        show("처리가 지연되고 있습니다.", "신청 순서에 따른 쿠폰 한 장을 보류해 두었습니다. 접수 번호 " + request.id);
+      } else {
+        show("접수 완료 · 결과를 기다리는 중입니다.", "접수 번호 " + request.id);
+      }
       delay = Math.min(delay + 500, 5000);
     } catch {
       show("결과를 다시 확인하고 있습니다.", "접수 번호 " + request.id);

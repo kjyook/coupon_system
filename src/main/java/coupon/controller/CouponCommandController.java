@@ -38,7 +38,7 @@ class CouponCommandController {
         if (!Events.validRequestId(requestId)) throw new ApiException(400, "올바른 접수 번호가 필요합니다.");
         var result = commands.requestIssue(new Events.Issue(couponId, userId, requestId), clientId != null && !newOnly);
         URI location = URI.create("/api/coupons/" + couponId + "/issue-requests/" + requestId);
-        return ResponseEntity.status("PROCESSING".equals(result.status()) ? 202 : 200)
+        return ResponseEntity.status(result.undecided() ? 202 : 200)
                 .location(location).body(ApiResponse.ok(result));
     }
 

@@ -17,9 +17,7 @@ import java.util.TreeSet;
 public class KafkaLogCleanupService {
     private static final Map<String, String> OWNERS = Map.of(
             Events.ISSUE_REQUEST, KafkaMessages.ISSUE_GROUP,
-            Events.ISSUE, KafkaMessages.ISSUE_GROUP,
             Events.USE, KafkaMessages.USE_GROUP,
-            Events.ISSUE_DLT, KafkaMessages.DLT_GROUP,
             Events.USE_DLT, KafkaMessages.DLT_GROUP);
 
     private final KafkaLog log;

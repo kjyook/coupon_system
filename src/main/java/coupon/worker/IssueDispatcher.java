@@ -3,6 +3,7 @@ package coupon.worker;
 import coupon.infra.CampaignCache;
 import coupon.infra.KafkaMessages;
 import coupon.model.Events;
+import coupon.service.CouponRecoveryService;
 import coupon.service.IssueDecisionService;
 import coupon.service.IssueDecisionService.Entry;
 import jakarta.annotation.PreDestroy;
@@ -65,6 +66,8 @@ final class IssueDispatcher {
         final ArrayDeque<Work> queue = new ArrayDeque<>();
         final ArrayDeque<Integer> segments = new ArrayDeque<>();
         int failures;
+        boolean isolating;
+        String lastError;
         ScheduledFuture<?> scheduled;
     }
 
@@ -72,24 +75,31 @@ final class IssueDispatcher {
     final class Assignment implements AutoCloseable {
         private final Map<Long, Lane> lanes = new HashMap<>();
         private boolean closed;
-        private boolean invalidRecord;
+        private boolean misconfigured;
 
         boolean accepting() {
             // Written and read by the owning Kafka thread.
-            return !invalidRecord;
+            return !misconfigured;
         }
 
         synchronized void submit(ConsumerRecord<String, String> record, Runnable completed) {
             if (closed) throw new IllegalStateException("partition already revoked");
-            if (invalidRecord) return;
+            if (misconfigured) return;
+            if (record.timestampType() != TimestampType.LOG_APPEND_TIME) {
+                // Every record of this topic has the same fault. Setting applicants aside would hide it.
+                misconfigured = true;
+                log.error("Topic {} must use LogAppendTime; holding partition {} at offset {}",
+                        record.topic(), record.partition(), record.offset());
+                return;
+            }
             Events.Issue request;
             try {
                 request = decode(record);
             } catch (IllegalArgumentException invalid) {
-                // Preserve the bad offset for replay. Let valid earlier receipts finish and commit.
-                invalidRecord = true;
-                log.error("Invalid issue at partition {} offset {}; holding this partition",
+                log.error("Unreadable issue at partition {} offset {}; keeping the original and moving on",
                         record.partition(), record.offset(), invalid);
+                skip(new Events.Message(record.topic(), record.partition(), record.offset(),
+                        record.key(), record.value(), record.timestamp()), CouponRecoveryService.reason(invalid), completed);
                 return;
             }
             // The decision transaction needs source coordinates and time. Do not retain the JSON.
@@ -98,6 +108,25 @@ final class IssueDispatcher {
             var lane = lanes.computeIfAbsent(request.couponId(), ignored -> new Lane());
             lane.queue.addLast(new Work(request, source, completed));
             if (lane.queue.size() == 1) schedule(lane, 0);
+        }
+
+        // Outside every lane: no coupon can be trusted. The offset stays open until the original is stored.
+        private void skip(Events.Message source, String error, Runnable completed) {
+            pool.execute(() -> {
+                synchronized (this) {
+                    if (closed) return;
+                }
+                try {
+                    decisions.skipUnreadable(source, error);
+                    synchronized (this) {
+                        if (!closed) completed.run();
+                    }
+                } catch (RuntimeException failure) {
+                    log.warn("Unable to keep unreadable issue at partition {} offset {}, retrying in 2 seconds",
+                            source.partition(), source.offset(), failure);
+                    pool.schedule(() -> skip(source, error, completed), 2, TimeUnit.SECONDS);
+                }
+            });
         }
 
         private void schedule(Lane lane, int delaySeconds) {
@@ -113,7 +142,8 @@ final class IssueDispatcher {
             }
             CampaignCache.Reason closure;
             try {
-                closure = decisions.decide(batch.stream().map(w -> new Entry(w.request(), w.source())).toList());
+                closure = lane.isolating ? isolate(lane, batch.get(0))
+                        : decisions.decide(batch.stream().map(w -> new Entry(w.request(), w.source())).toList());
             } catch (RuntimeException failure) {
                 retry(lane, failure);
                 return;
@@ -136,14 +166,34 @@ final class IssueDispatcher {
                 }
                 lane.segments.removeFirst();
                 lane.failures = 0;
+                lane.isolating = false;
                 for (int i = 0; i < batch.size(); i++) lane.queue.removeFirst();
                 if (lane.queue.isEmpty()) lanes.remove(batch.get(0).request().couponId());
                 else schedule(lane, 0);
             }
         }
 
+        // Only the lane's single scheduled task reads or writes the isolation state.
+        private CampaignCache.Reason isolate(Lane lane, Work work) {
+            var source = work.source();
+            var stored = new Events.Message(source.topic(), source.partition(), source.offset(),
+                    source.key(), messages.write(work.request()), source.acceptedMs());
+            var closure = decisions.isolate(new Entry(work.request(), stored), lane.lastError);
+            log.error("Issue set aside: coupon {} partition {} offset {}: {}",
+                    work.request().couponId(), source.partition(), source.offset(), lane.lastError);
+            return closure;
+        }
+
         private synchronized void retry(Lane lane, RuntimeException failure) {
             if (closed) return;
+            if (lane.isolating) {
+                // Nothing was stored. Hold the lane and start over, so nobody passes an unknown winner.
+                lane.isolating = false;
+                lane.failures = 0;
+                log.error("Unable to set the first issue of the lane aside. Holding the lane.", failure);
+                schedule(lane, 2);
+                return;
+            }
             int count = lane.segments.getFirst();
             var first = lane.queue.getFirst();
             boolean unavailable = databaseUnavailable(failure);
@@ -158,13 +208,14 @@ final class IssueDispatcher {
                 schedule(lane, 0);
                 return;
             }
-            if (count == 1 && lane.failures == 3 && !unavailable) {
-                log.error("Issue blocked: coupon {} partition {} offset {}. Fix before continuing this lane.",
-                        first.request().couponId(), first.source().partition(), first.source().offset(), failure);
-            } else {
-                log.warn("Retrying {} issue requests at partition {} offset {} in 2 seconds",
-                        count, first.source().partition(), first.source().offset(), failure);
+            if (lane.failures >= 3) {
+                lane.isolating = true;
+                lane.lastError = CouponRecoveryService.reason(failure);
+                schedule(lane, 0);
+                return;
             }
+            log.warn("Retrying {} issue requests at partition {} offset {} in 2 seconds",
+                    count, first.source().partition(), first.source().offset(), failure);
             schedule(lane, 2);
         }
 
@@ -196,9 +247,8 @@ final class IssueDispatcher {
         var request = messages.read(record.value(), Events.Issue.class);
         if (request == null || request.couponId() <= 0 || request.userId() <= 0
                 || !Events.validRequestId(request.requestId())
-                || !Long.toString(request.couponId()).equals(record.key())
-                || record.timestampType() != TimestampType.LOG_APPEND_TIME) {
-            throw new IllegalArgumentException("발급 요청 키 또는 Kafka 기록 시각 불일치");
+                || !Long.toString(request.couponId()).equals(record.key())) {
+            throw new IllegalArgumentException("발급 요청 내용 또는 키 불일치");
         }
         return request;
     }

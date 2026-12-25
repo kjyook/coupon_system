@@ -36,7 +36,7 @@ import java.util.concurrent.TimeUnit;
 @ConditionalOnProperty(name = "coupon.issue-mode", havingValue = "ring", matchIfMissing = true)
 final class RingIssueConsumer {
     enum Reuse { OFF, WORK }
-    enum Pause { WORK, TRACKING, INVALID }
+    enum Pause { WORK, TRACKING, MISCONFIGURED }
 
     private static final Logger log = LoggerFactory.getLogger(RingIssueConsumer.class);
     private final ConsumerFactory<String, String> factory;
@@ -115,7 +115,7 @@ final class RingIssueConsumer {
         long pausedAt;
 
         Pause pauseReason() {
-            if (!assignment.accepting()) return Pause.INVALID;
+            if (!assignment.accepting()) return Pause.MISCONFIGURED;
             if (window.remaining() < pollSize) return Pause.TRACKING;
             if (window.availableWork() < pollSize) return Pause.WORK;
             return null;
